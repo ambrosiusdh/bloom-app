@@ -8,6 +8,14 @@ import org.springframework.http.HttpStatus;
 @AllArgsConstructor
 public enum ErrorCode {
     GOODS_RECEIPT_NOT_FOUND(ErrorCodeConstants.GOODS_RECEIPT_NOT_FOUND_CODE, HttpStatus.NOT_FOUND, ErrorCodeConstants.GOODS_RECEIPT_NOT_FOUND_MESSAGE),
+    GOODS_RECEIPT_HAS_PAYMENTS("goods_receipt_has_payments", HttpStatus.CONFLICT,
+        "Goods receipt %s cannot be cancelled because it has recorded supplier payments"),
+    GOODS_RECEIPT_INSUFFICIENT_STOCK("goods_receipt_insufficient_stock", HttpStatus.CONFLICT, "%s"),
+    GOODS_RECEIPT_CODE_INVALID("goods_receipt_code_invalid", HttpStatus.BAD_REQUEST, "%s"),
+    GOODS_RECEIPT_CODE_ALREADY_EXISTS("goods_receipt_code_already_exists", HttpStatus.CONFLICT,
+        "Receipt code %s is already reserved by an existing receipt. Choose another code or omit code for generation."),
+    GOODS_RECEIPT_SUBMISSION_NOT_FOUND("goods_receipt_submission_not_found", HttpStatus.NOT_FOUND,
+        "No committed goods receipt is visible for this submission key. Keep the key and resolve the original request outcome."),
 
     SUPPLIER_NOT_FOUND(ErrorCodeConstants.SUPPLIER_NOT_FOUND_CODE, HttpStatus.NOT_FOUND, ErrorCodeConstants.SUPPLIER_NOT_FOUND_MESSAGE),
     SUPPLIER_CODE_ALREADY_EXISTS(ErrorCodeConstants.SUPPLIER_CODE_ALREADY_EXISTS_CODE, HttpStatus.CONFLICT, ErrorCodeConstants.SUPPLIER_CODE_ALREADY_EXISTS_MESSAGE),

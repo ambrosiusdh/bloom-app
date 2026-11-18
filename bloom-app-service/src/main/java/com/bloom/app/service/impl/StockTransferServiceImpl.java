@@ -10,7 +10,7 @@ import com.bloom.app.domain.enums.MovementSourceType;
 import com.bloom.app.domain.enums.MovementType;
 import com.bloom.app.domain.enums.StockLocation;
 import com.bloom.app.domain.exception.IdempotencyConflictException;
-import com.bloom.app.domain.exception.InsufficientStockException;
+import com.bloom.app.domain.exception.StockTransferValidationException;
 import com.bloom.app.domain.exception.ResourceNotFoundException;
 import com.bloom.app.domain.model.Item;
 import com.bloom.app.domain.model.StockTransfer;
@@ -18,10 +18,12 @@ import com.bloom.app.domain.model.StockTransferLine;
 import com.bloom.app.domain.validation.InventoryQuantityValidator;
 import com.bloom.app.persistence.repository.ItemRepository;
 import com.bloom.app.persistence.repository.StockTransferRepository;
+import com.bloom.app.persistence.repository.StockMovementRepository;
 import com.bloom.app.service.DocumentCounterService;
 import com.bloom.app.service.StockMovementService;
 import com.bloom.app.service.StockTransferService;
 import com.bloom.app.service.mapper.StockTransferMapper;
+import com.bloom.app.service.mapper.StockMovementMapper;
 import com.bloom.app.service.specification.StockTransferSpecification;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -51,12 +53,15 @@ import java.util.Set;
 @RequiredArgsConstructor
 public class StockTransferServiceImpl implements StockTransferService {
     static final int MAX_REQUEST_KEY_LENGTH = 100;
+    private static final BigDecimal MAX_QUANTITY = new BigDecimal("999999999999999.9999");
 
     private final StockTransferRepository stockTransferRepository;
     private final ItemRepository itemRepository;
     private final StockTransferMapper stockTransferMapper;
     private final StockMovementService stockMovementService;
     private final DocumentCounterService documentCounterService;
+    private final StockMovementRepository stockMovementRepository;
+    private final StockMovementMapper stockMovementMapper;
 
     @Override
     @Transactional
@@ -75,7 +80,7 @@ public class StockTransferServiceImpl implements StockTransferService {
             if (!existing.getRequestHash().equals(requestHash)) {
                 throw new IdempotencyConflictException();
             }
-            return stockTransferMapper.toResponse(existing);
+            return toDetailResponse(existing);
         }
 
         List<String> requestedSkus = request.getLines().stream()
@@ -86,18 +91,11 @@ public class StockTransferServiceImpl implements StockTransferService {
         Map<String, Item> itemBySku = new HashMap<>();
         lockedItems.forEach(item -> itemBySku.put(item.getSku(), item));
 
-        if (lockedItems.size() != requestedSkus.size()) {
-            String missingSku = requestedSkus.stream()
-                .filter(sku -> !itemBySku.containsKey(sku))
-                .findFirst()
-                .orElse("unknown");
-            throw new ResourceNotFoundException("Item not found: " + missingSku);
-        }
-
         List<PreparedLine> preparedLines = new ArrayList<>();
-        for (StockTransferLineRequest lineRequest : request.getLines()) {
+        for (int index = 0; index < request.getLines().size(); index++) {
+            StockTransferLineRequest lineRequest = request.getLines().get(index);
             Item item = itemBySku.get(lineRequest.getItemSku().trim());
-            validateLineAgainstItem(lineRequest, item, request.getSourceLocation());
+            validateLineAgainstItem(index, lineRequest, item, request);
             preparedLines.add(new PreparedLine(item, lineRequest.getQuantity()));
         }
         // Item rows have already been locked by ascending id. Persist movements in
@@ -147,7 +145,7 @@ public class StockTransferServiceImpl implements StockTransferService {
         savedTransfer.setCreatedAt(
             stockTransferRepository.findPersistedCreatedAtById(savedTransfer.getId()));
         log.debug("Created stock transfer {} with {} lines", savedTransfer.getCode(), transferLines.size());
-        return stockTransferMapper.toResponse(savedTransfer);
+        return toDetailResponse(savedTransfer);
     }
 
     @Override
@@ -158,7 +156,20 @@ public class StockTransferServiceImpl implements StockTransferService {
         }
         StockTransfer transfer = stockTransferRepository.findByCode(code)
             .orElseThrow(() -> new ResourceNotFoundException("Stock transfer not found: " + code));
-        return stockTransferMapper.toResponse(transfer);
+        return toDetailResponse(transfer);
+    }
+
+    private StockTransferResponse toDetailResponse(StockTransfer transfer) {
+        StockTransferResponse response = stockTransferMapper.toResponse(transfer);
+        response.setMovements(stockMovementRepository.findPersistedDetailsBySourceTypeAndSourceId(
+                MovementSourceType.TRANSFER, transfer.getId()).stream()
+            .map(persisted -> {
+                var movement = stockMovementMapper.toResponse(persisted.getMovement());
+                movement.setCreatedAt(persisted.getCreatedAt());
+                return movement;
+            })
+            .toList());
+        return response;
     }
 
     @Override
@@ -191,57 +202,98 @@ public class StockTransferServiceImpl implements StockTransferService {
 
     private void validateRequestShape(CreateStockTransferRequest request) {
         if (request == null) {
-            throw new IllegalArgumentException("Stock transfer request is required");
+            throw invalid("request", "REQUIRED", "Stock transfer request is required");
         }
         if (request.getSourceLocation() == null) {
-            throw new IllegalArgumentException("Source location is required");
+            throw invalid("sourceLocation", "REQUIRED", "Source location is required");
         }
         if (request.getDestinationLocation() == null) {
-            throw new IllegalArgumentException("Destination location is required");
+            throw invalid("destinationLocation", "REQUIRED", "Destination location is required");
         }
         if (request.getSourceLocation() == request.getDestinationLocation()) {
-            throw new IllegalArgumentException("Source and destination locations must differ");
+            throw invalid("destinationLocation", "SAME_LOCATION", "Source and destination locations must differ");
         }
         if (request.getDescription() != null && request.getDescription().length() > 255) {
-            throw new IllegalArgumentException("Description must not exceed 255 characters");
+            throw invalid("description", "TOO_LONG", "Description must not exceed 255 characters");
         }
         if (request.getLines() == null || request.getLines().isEmpty()) {
-            throw new IllegalArgumentException("Transfer lines are required");
+            throw invalid("lines", "REQUIRED", "Transfer lines are required");
         }
 
         Set<String> skus = new HashSet<>();
-        for (StockTransferLineRequest line : request.getLines()) {
+        for (int index = 0; index < request.getLines().size(); index++) {
+            StockTransferLineRequest line = request.getLines().get(index);
             if (line == null) {
-                throw new IllegalArgumentException("Transfer line is required");
+                throw invalidLine(index, null, null, "REQUIRED", "Transfer line is required");
             }
             if (line.getItemSku() == null || line.getItemSku().isBlank()) {
-                throw new IllegalArgumentException("Item SKU is required");
+                throw invalidLine(index, line, "itemSku", "REQUIRED", "Item SKU is required");
             }
             String sku = line.getItemSku().trim();
             if (!skus.add(sku)) {
-                throw new IllegalArgumentException("Duplicate item lines are not allowed: " + sku);
+                throw invalidLine(index, line, "itemSku", "DUPLICATE_ITEM",
+                    "Duplicate item lines are not allowed: " + sku);
             }
             if (line.getUnitOfMeasure() == null) {
-                throw new IllegalArgumentException("Unit of measure is required for item: " + sku);
+                throw invalidLine(index, line, "unitOfMeasure", "REQUIRED",
+                    "Unit of measure is required for item: " + sku);
             }
-            InventoryQuantityValidator.validateIncoming(line.getQuantity(), true);
+            validateQuantity(index, line, true);
         }
     }
 
     private void validateLineAgainstItem(
-            StockTransferLineRequest lineRequest, Item item, StockLocation sourceLocation) {
+            int index, StockTransferLineRequest lineRequest, Item item, CreateStockTransferRequest request) {
+        if (item == null) {
+            throw invalidLine(index, lineRequest, "itemSku", "ITEM_NOT_FOUND",
+                "Item not found: " + lineRequest.getItemSku().trim());
+        }
+        if (!item.isActive()) {
+            throw invalidLine(index, lineRequest, "itemSku", "ITEM_INACTIVE",
+                "Inactive item cannot be transferred: " + item.getSku());
+        }
         if (lineRequest.getUnitOfMeasure() != item.getBaseUnitOfMeasure()) {
-            throw new IllegalArgumentException(
+            throw invalidLine(index, lineRequest, "unitOfMeasure", "UNIT_MISMATCH",
                 "Unit of measure must match base unit " + item.getBaseUnitOfMeasure()
                     + " for item: " + item.getSku()
             );
         }
-        InventoryQuantityValidator.validateIncoming(
-            lineRequest.getQuantity(), item.isFractionalQuantityAllowed());
-        BigDecimal available = stockAt(item, sourceLocation);
+        validateQuantity(index, lineRequest, item.isFractionalQuantityAllowed());
+        BigDecimal available = stockAt(item, request.getSourceLocation());
         if (available.compareTo(lineRequest.getQuantity()) < 0) {
-            throw new InsufficientStockException(item.getSku(), sourceLocation);
+            throw invalidLine(index, lineRequest, "quantity", "INSUFFICIENT_STOCK",
+                "Insufficient stock for item " + item.getSku() + " at " + request.getSourceLocation()
+                    + ": available " + available.toPlainString()
+                    + ", requested " + lineRequest.getQuantity().toPlainString());
         }
+        if (stockAt(item, request.getDestinationLocation()).add(lineRequest.getQuantity())
+                .compareTo(MAX_QUANTITY) > 0) {
+            throw invalidLine(index, lineRequest, "quantity", "DESTINATION_STOCK_OVERFLOW",
+                "Resulting destination stock exceeds supported maximum " + MAX_QUANTITY.toPlainString());
+        }
+    }
+
+    private void validateQuantity(int index, StockTransferLineRequest line, boolean fractionalAllowed) {
+        try {
+            InventoryQuantityValidator.validateIncoming(line.getQuantity(), fractionalAllowed);
+        } catch (IllegalArgumentException exception) {
+            throw invalidLine(index, line, "quantity", "INVALID_QUANTITY", exception.getMessage());
+        }
+        if (line.getQuantity().compareTo(MAX_QUANTITY) > 0) {
+            throw invalidLine(index, line, "quantity", "QUANTITY_OUT_OF_RANGE",
+                "Quantity exceeds supported maximum " + MAX_QUANTITY.toPlainString());
+        }
+    }
+
+    private StockTransferValidationException invalid(String field, String code, String message) {
+        return new StockTransferValidationException(field, null, null, code, message);
+    }
+
+    private StockTransferValidationException invalidLine(
+            int index, StockTransferLineRequest line, String field, String code, String message) {
+        return new StockTransferValidationException(
+            "lines[" + index + "]" + (field == null ? "" : "." + field), index,
+            line == null || line.getItemSku() == null ? null : line.getItemSku().trim(), code, message);
     }
 
     private BigDecimal stockAt(Item item, StockLocation location) {

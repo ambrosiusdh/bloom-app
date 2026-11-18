@@ -4,15 +4,23 @@ import com.bloom.app.api.dto.request.goodsreceipt.CancelGoodsReceiptRequest;
 import com.bloom.app.api.dto.request.goodsreceipt.CreateGoodsReceiptItemRequest;
 import com.bloom.app.api.dto.request.goodsreceipt.CreateGoodsReceiptRequest;
 import com.bloom.app.api.dto.request.goodsreceipt.FilterGoodsReceiptRequest;
+import com.bloom.app.api.dto.request.stockmovement.FilterStockMovementRequest;
 import com.bloom.app.api.dto.response.goodsreceipt.GoodsReceiptResponse;
+import com.bloom.app.api.dto.request.stockadjustment.CreateStockAdjustmentRequest;
+import com.bloom.app.api.dto.request.stockadjustment.StockAdjustmentItemRequest;
+import com.bloom.app.api.dto.request.supplier.CreateSupplierRequest;
+import com.bloom.app.api.dto.request.supplier.FilterSupplierRequest;
 import com.bloom.app.api.dto.request.supplierpayment.CreateSupplierPaymentRequest;
 import com.bloom.app.api.dto.request.supplierpayment.VoidSupplierPaymentRequest;
 import com.bloom.app.domain.enums.GoodsReceiptStatus;
 import com.bloom.app.domain.enums.MovementSourceType;
+import com.bloom.app.domain.enums.MovementType;
+import com.bloom.app.domain.enums.StockAdjustmentActionType;
 import com.bloom.app.domain.enums.StockLocation;
 import com.bloom.app.domain.enums.SupplierPaymentMethod;
 import com.bloom.app.domain.enums.SupplierPaymentStatus;
-import com.bloom.app.domain.exception.GoodsReceiptConflictException;
+import com.bloom.app.domain.error.ErrorCode;
+import com.bloom.app.domain.exception.BusinessException;
 import com.bloom.app.domain.exception.GoodsReceiptIdempotencyConflictException;
 import com.bloom.app.domain.model.GoodsReceipt;
 import com.bloom.app.domain.model.Item;
@@ -23,10 +31,17 @@ import com.bloom.app.persistence.repository.ItemRepository;
 import com.bloom.app.persistence.repository.StockMovementRepository;
 import com.bloom.app.persistence.repository.SupplierRepository;
 import com.bloom.app.service.GoodsReceiptService;
+import com.bloom.app.service.DocumentCounterService;
+import com.bloom.app.service.StockMovementQueryService;
+import com.bloom.app.domain.enums.DocumentType;
+import com.bloom.app.service.StockAdjustmentService;
 import com.bloom.app.service.SupplierPaymentService;
+import com.bloom.app.service.SupplierService;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -63,7 +78,19 @@ class GoodsReceiptPostgreSqlIntegrationTest {
     private GoodsReceiptService goodsReceiptService;
 
     @Autowired
+    private DocumentCounterService documentCounterService;
+
+    @Autowired
+    private StockMovementQueryService stockMovementQueryService;
+
+    @Autowired
     private SupplierPaymentService supplierPaymentService;
+
+    @Autowired
+    private SupplierService supplierService;
+
+    @Autowired
+    private StockAdjustmentService stockAdjustmentService;
 
     @Autowired
     private GoodsReceiptRepository goodsReceiptRepository;
@@ -179,43 +206,211 @@ class GoodsReceiptPostgreSqlIntegrationTest {
     }
 
     @Test
-    void cancellationPostsCompensatingMovementExactlyOnceAndRejectsPaidReceipt() {
+    void cancellationPreservesFractionalReceiptAndReversesBothLocationsExactlyOnce() {
         authenticate();
         Supplier supplier = supplier(true);
-        Item item = fractionalItem("RECEIPT-CANCEL", "5.0000", "0.0000");
+        Item item = fractionalItem("RECEIPT-CANCEL", "5.0000", "2.0000");
         GoodsReceiptResponse created = goodsReceiptService.createGoodsReceipt(
             "goods-receipt-" + UUID.randomUUID(),
             request(supplier.getCode(), List.of(
-                line(item.getSku(), "1.2500", "4.0000", StockLocation.STORE))));
+                line(item.getSku(), "1.2501", "4.0000", StockLocation.STORE),
+                line(item.getSku(), "0.0002", "4.0000", StockLocation.STORE),
+                line(item.getSku(), "0.7894", "8.0000", StockLocation.WAREHOUSE))));
+
+        assertThat(created.isCanCancel()).isTrue();
+        assertThat(supplierService.getOutstandingBalance(supplier.getCode()).getOutstandingAmount())
+            .isEqualByComparingTo(created.getTotalAmount());
 
         GoodsReceiptResponse cancelled = goodsReceiptService.cancelGoodsReceipt(
-            created.getCode(), CancelGoodsReceiptRequest.builder().reason("Supplier return").build());
+            created.getCode(), CancelGoodsReceiptRequest.builder().reason(" Supplier return ").build());
         assertThat(cancelled.getStatus()).isEqualTo(GoodsReceiptStatus.CANCELLED);
+        assertThat(cancelled.isCanCancel()).isFalse();
         assertThat(cancelled.getCancellationReason()).isEqualTo("Supplier return");
         assertThat(cancelled.getCancelledAt()).isNotNull();
         assertThat(cancelled.getCancelledBy()).isEqualTo("admin");
-        assertThat(itemRepository.findById(item.getId()).orElseThrow().getStockStore())
-            .isEqualByComparingTo("5.0000");
+        assertThat(cancelled.getCode()).isEqualTo(created.getCode());
+        assertThat(cancelled.getId()).isEqualTo(created.getId());
+        assertThat(cancelled.getTotalAmount()).isEqualByComparingTo(created.getTotalAmount());
+        assertThat(cancelled.getItems()).usingRecursiveFieldByFieldElementComparatorIgnoringFields("item")
+            .containsExactlyElementsOf(created.getItems());
+        assertThat(cancelled.getOutstandingAmount()).isZero();
+        assertThat(supplierService.getOutstandingBalance(supplier.getCode()).getOutstandingAmount()).isZero();
+        assertThat(goodsReceiptService.getGoodsReceiptDetails(created.getCode()).getCancellationReason())
+            .isEqualTo(cancelled.getCancellationReason());
+        assertThat(itemRepository.findById(item.getId()).orElseThrow()).satisfies(updated -> {
+            assertThat(updated.getStockStore()).isEqualByComparingTo("5.0000");
+            assertThat(updated.getStockWarehouse()).isEqualByComparingTo("2.0000");
+        });
+        var originalMovements = stockMovementRepository.findBySourceTypeAndSourceId(
+            MovementSourceType.GOODS_RECEIPT, created.getId());
+        assertThat(originalMovements).hasSize(2);
         assertThat(stockMovementRepository.findBySourceTypeAndSourceId(
-            MovementSourceType.GOODS_RECEIPT_CANCELLATION, created.getId())).hasSize(1);
+            MovementSourceType.GOODS_RECEIPT_CANCELLATION, created.getId())).hasSize(2)
+            .allSatisfy(movement -> {
+                assertThat(movement.getMovementType()).isEqualTo(MovementType.OUT);
+                assertThat(movement.getReferenceNo()).isEqualTo(created.getCode());
+                assertThat(movement.getQuantity()).isEqualByComparingTo(
+                    movement.getStockLocation() == StockLocation.STORE ? "1.2503" : "0.7894");
+                assertThat(originalMovements).anySatisfy(original -> {
+                    assertThat(original.getStockLocation()).isEqualTo(movement.getStockLocation());
+                    assertThat(original.getQuantity()).isEqualByComparingTo(movement.getQuantity());
+                });
+            });
 
         GoodsReceiptResponse replayedCancellation = goodsReceiptService.cancelGoodsReceipt(
             created.getCode(), CancelGoodsReceiptRequest.builder().reason("Ignored retry text").build());
         assertThat(replayedCancellation.getCancelledAt()).isEqualTo(cancelled.getCancelledAt());
+        assertThat(replayedCancellation.getCancellationReason()).isEqualTo(cancelled.getCancellationReason());
         assertThat(stockMovementRepository.findBySourceTypeAndSourceId(
-            MovementSourceType.GOODS_RECEIPT_CANCELLATION, created.getId())).hasSize(1);
+            MovementSourceType.GOODS_RECEIPT_CANCELLATION, created.getId())).hasSize(2);
         assertThat(itemRepository.findById(item.getId()).orElseThrow().getStockStore())
             .isEqualByComparingTo("5.0000");
+        for (int retry = 0; retry < 3; retry++) {
+            GoodsReceiptResponse repeated = goodsReceiptService.cancelGoodsReceipt(created.getCode(),
+                CancelGoodsReceiptRequest.builder().reason("Repeated cancellation " + retry).build());
+            assertThat(repeated.getCancelledAt()).isEqualTo(cancelled.getCancelledAt());
+            assertThat(repeated.getCancelledBy()).isEqualTo(cancelled.getCancelledBy());
+            assertThat(repeated.getOutstandingAmount()).isZero();
+        }
+        assertThat(stockMovementRepository.findBySourceTypeAndSourceId(
+            MovementSourceType.GOODS_RECEIPT_CANCELLATION, created.getId())).hasSize(2);
+        assertThat(itemRepository.findById(item.getId()).orElseThrow().getStockWarehouse())
+            .isEqualByComparingTo("2.0000");
+        assertThat(supplierService.getOutstandingBalance(supplier.getCode()).getOutstandingAmount()).isZero();
+    }
 
+    @Test
+    void submissionLookupResolvesTheCommittedAutomaticCodeWithoutCreatingAnotherReceipt() {
+        authenticate();
+        Supplier supplier = supplier(true);
+        Item item = fractionalItem("SUBMISSION-LOOKUP", "0.0000", "0.0000");
+        String key = "lookup-" + UUID.randomUUID();
+        assertThatThrownBy(() -> goodsReceiptService.getGoodsReceiptSubmission(key))
+            .isInstanceOfSatisfying(BusinessException.class, error ->
+                assertThat(error.getErrorCode()).isEqualTo(ErrorCode.GOODS_RECEIPT_SUBMISSION_NOT_FOUND));
+        var created = goodsReceiptService.createGoodsReceipt(key, request(supplier.getCode(), List.of(
+            line(item.getSku(), "0.1250", "8.0000", StockLocation.WAREHOUSE))));
+        long count = goodsReceiptRepository.count();
+        for (int read = 0; read < 3; read++) {
+            var resolved = goodsReceiptService.getGoodsReceiptSubmission(key);
+            assertThat(resolved.getId()).isEqualTo(created.getId());
+            assertThat(resolved.getCode()).isEqualTo(created.getCode());
+            assertThat(resolved.getOutstandingAmount()).isEqualByComparingTo("1.0000");
+            assertThat(resolved.getInitialPayment()).isNull();
+        }
+        assertThat(goodsReceiptRepository.count()).isEqualTo(count);
+        assertThat(itemRepository.findById(item.getId()).orElseThrow().getStockWarehouse())
+            .isEqualByComparingTo("0.1250");
+    }
+
+    @Test
+    void customSlashCodeRoundTripsThroughHistoryPayablesPaymentsMovementsAndCancellation() {
+        authenticate();
+        Supplier supplier = supplier(true);
+        Item item = fractionalItem("CUSTOM-CODE", "0.0000", "0.0000");
+        String code = "Custom/" + UUID.randomUUID() + "/_100%+?#";
+        CreateGoodsReceiptRequest request = request(supplier.getCode(), List.of(
+            line(item.getSku(), "1.2345", "2.0000", StockLocation.STORE)));
+        request.setCode("  " + code + "  ");
+        String key = "custom-code-" + UUID.randomUUID();
+
+        GoodsReceiptResponse created = goodsReceiptService.createGoodsReceipt(key, request);
+        assertThat(created.getCode()).isEqualTo(code);
+        request.setCode(code);
+        assertThat(goodsReceiptService.createGoodsReceipt(key, request).getId()).isEqualTo(created.getId());
+        assertThat(goodsReceiptService.getGoodsReceiptDetails(code).getId()).isEqualTo(created.getId());
+        assertThat(goodsReceiptService.filterGoodsReceipts(
+            FilterGoodsReceiptRequest.builder().exactCode(code).supplierCode(supplier.getCode()).build(),
+            PageRequest.of(0, 10)).getContent()).extracting(GoodsReceiptResponse::getCode).containsExactly(code);
+        assertThat(supplierService.getOutstandingBalance(supplier.getCode()).getOutstandingAmount())
+            .isEqualByComparingTo("2.4690");
+        assertThat(supplierPaymentService.getReceiptPaymentHistory(code, PageRequest.of(0, 10))).isEmpty();
+        assertThat(stockMovementQueryService.filterMovements(
+            FilterStockMovementRequest.builder().reference(code).build(), PageRequest.of(0, 10)).getContent())
+            .hasSize(1).allSatisfy(movement -> assertThat(movement.getReferenceNo()).isEqualTo(code));
+
+        goodsReceiptService.cancelGoodsReceipt(code, CancelGoodsReceiptRequest.builder().reason("Duplicate").build());
+        for (int retry = 0; retry < 3; retry++) {
+            assertThat(goodsReceiptService.cancelGoodsReceipt(code,
+                CancelGoodsReceiptRequest.builder().reason("Retry").build()).getOutstandingAmount()).isZero();
+        }
+        assertThat(supplierService.getOutstandingBalance(supplier.getCode()).getOutstandingAmount()).isZero();
+        assertThat(stockMovementRepository.findBySourceTypeAndSourceId(
+            MovementSourceType.GOODS_RECEIPT_CANCELLATION, created.getId())).hasSize(1);
+        assertThatThrownBy(() -> goodsReceiptService.createGoodsReceipt("duplicate-" + UUID.randomUUID(), request))
+            .isInstanceOfSatisfying(BusinessException.class, error ->
+                assertThat(error.getErrorCode()).isEqualTo(ErrorCode.GOODS_RECEIPT_CODE_ALREADY_EXISTS));
+        assertThat(itemRepository.findById(item.getId()).orElseThrow().getStockStore()).isZero();
+
+        request.setCode(code.toLowerCase(java.util.Locale.ROOT));
+        assertThat(goodsReceiptService.createGoodsReceipt("case-sensitive-" + UUID.randomUUID(), request).getCode())
+            .isEqualTo(code.toLowerCase(java.util.Locale.ROOT));
+        assertThat(goodsReceiptService.filterGoodsReceipts(
+            FilterGoodsReceiptRequest.builder().exactCode(code).supplierCode(supplier.getCode()).build(),
+            PageRequest.of(0, 10)).getContent()).hasSize(1).allSatisfy(receipt -> {
+                assertThat(receipt.getCode()).isEqualTo(code);
+                assertThat(receipt.getStatus()).isEqualTo(GoodsReceiptStatus.CANCELLED);
+            });
+        request.setCode(code + "-changed");
+        assertThatThrownBy(() -> goodsReceiptService.createGoodsReceipt(key, request))
+            .isInstanceOf(GoodsReceiptIdempotencyConflictException.class);
+    }
+
+    @Test
+    void automaticGenerationSkipsCodesAlreadyReservedByCustomReceipts() {
+        authenticate();
+        Supplier supplier = supplier(true);
+        Item item = fractionalItem("CUSTOM-COUNTER", "0.0000", "0.0000");
+        String previous = documentCounterService.generateNextCode(DocumentType.GOODS_RECEIPT);
+        int lastSlash = previous.lastIndexOf('/');
+        String next = previous.substring(0, lastSlash + 1)
+            + String.format("%04d", Long.parseLong(previous.substring(lastSlash + 1)) + 1);
+        CreateGoodsReceiptRequest request = request(supplier.getCode(), List.of(
+            line(item.getSku(), "1.0000", "1.0000", StockLocation.STORE)));
+        request.setCode(next);
+        GoodsReceiptResponse reserved = goodsReceiptService.createGoodsReceipt("reserve-" + UUID.randomUUID(), request);
+        goodsReceiptService.cancelGoodsReceipt(reserved.getCode(),
+            CancelGoodsReceiptRequest.builder().reason("Reserved code test").build());
+        request.setCode(null);
+        GoodsReceiptResponse automatic = goodsReceiptService.createGoodsReceipt("auto-" + UUID.randomUUID(), request);
+        assertThat(automatic.getCode()).isNotEqualTo(next).startsWith(previous.substring(0, lastSlash + 1));
+        assertThat(automatic.getInitialPayment()).isNull();
+        assertThat(automatic.getPaymentStatus()).isEqualTo(SupplierPaymentStatus.UNPAID);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "  ", "HAS SPACE", "EMBEDDED\tTAB", "EMBEDDED\nLINE", "A\u00A0B"})
+    void invalidCustomCodeCreatesNoReceiptStockOrPayable(String code) {
+        authenticate();
+        Supplier supplier = supplier(true);
+        Item item = fractionalItem("CUSTOM-INVALID", "0.0000", "0.0000");
+        var request = request(supplier.getCode(), List.of(
+            line(item.getSku(), "1.0000", "1.0000", StockLocation.STORE)));
+        request.setCode(code);
+        long countBefore = goodsReceiptRepository.count();
+        assertThatThrownBy(() -> goodsReceiptService.createGoodsReceipt("invalid-" + UUID.randomUUID(), request))
+            .isInstanceOfSatisfying(BusinessException.class, error ->
+                assertThat(error.getErrorCode()).isEqualTo(ErrorCode.GOODS_RECEIPT_CODE_INVALID));
+        assertThat(goodsReceiptRepository.count()).isEqualTo(countBefore);
+        assertThat(itemRepository.findById(item.getId()).orElseThrow().getStockStore()).isZero();
+        assertThat(supplierService.getOutstandingBalance(supplier.getCode()).getOutstandingAmount()).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"1.0000", "4.0000"})
+    void cancellationRejectsPartialOrFullPaymentEvenAfterVoid(String paymentAmount) {
+        authenticate();
+        Supplier supplier = supplier(true);
+        Item item = fractionalItem("RECEIPT-PAID", "0.0000", "0.0000");
         GoodsReceiptResponse paid = goodsReceiptService.createGoodsReceipt(
             "goods-receipt-" + UUID.randomUUID(),
             request(supplier.getCode(), List.of(
                 line(item.getSku(), "1.0000", "4.0000", StockLocation.WAREHOUSE))));
-        supplierPaymentService.createPayment(
+        var payment = supplierPaymentService.createPayment(
             paid.getCode(),
             "payment-" + UUID.randomUUID(),
             CreateSupplierPaymentRequest.builder()
-                .amount(new BigDecimal("1.0000"))
+                .amount(new BigDecimal(paymentAmount))
                 .paymentMethod(SupplierPaymentMethod.BANK_TRANSFER)
                 .paidAt(Instant.parse("2026-08-25T11:00:00Z"))
                 .reference("BANK-REF")
@@ -223,12 +418,106 @@ class GoodsReceiptPostgreSqlIntegrationTest {
 
         assertThatThrownBy(() -> goodsReceiptService.cancelGoodsReceipt(
             paid.getCode(), CancelGoodsReceiptRequest.builder().reason("Not allowed").build()))
-            .isInstanceOf(GoodsReceiptConflictException.class)
-            .hasMessageContaining("active payments");
+            .isInstanceOfSatisfying(BusinessException.class, error ->
+                assertThat(error.getErrorCode()).isEqualTo(ErrorCode.GOODS_RECEIPT_HAS_PAYMENTS));
+
+        supplierPaymentService.voidPayment(payment.getId(),
+            VoidSupplierPaymentRequest.builder().reason("Duplicate transfer").build());
+        GoodsReceiptResponse afterVoid = goodsReceiptService.getGoodsReceiptDetails(paid.getCode());
+        assertThat(afterVoid.getPaymentStatus()).isEqualTo(SupplierPaymentStatus.UNPAID);
+        assertThat(afterVoid.isCanCancel()).isFalse();
+        assertThatThrownBy(() -> goodsReceiptService.cancelGoodsReceipt(
+            paid.getCode(), CancelGoodsReceiptRequest.builder().reason("Still not allowed").build()))
+            .isInstanceOfSatisfying(BusinessException.class, error ->
+                assertThat(error.getErrorCode()).isEqualTo(ErrorCode.GOODS_RECEIPT_HAS_PAYMENTS));
         assertThat(goodsReceiptRepository.findDetailsByCode(paid.getCode()).orElseThrow().getStatus())
             .isEqualTo(GoodsReceiptStatus.POSTED);
         assertThat(stockMovementRepository.findBySourceTypeAndSourceId(
             MovementSourceType.GOODS_RECEIPT_CANCELLATION, paid.getId())).isEmpty();
+    }
+
+    @Test
+    void insufficientStockInOneLocationRollsBackAllReversalsAndKeepsPayable() {
+        authenticate();
+        Supplier supplier = supplier(true);
+        Item item = fractionalItem("RECEIPT-SHORTAGE", "0.0000", "0.0000");
+        GoodsReceiptResponse created = goodsReceiptService.createGoodsReceipt(
+            "goods-receipt-" + UUID.randomUUID(), request(supplier.getCode(), List.of(
+                line(item.getSku(), "1.3210", "2.0000", StockLocation.STORE),
+                line(item.getSku(), "3.4321", "4.0000", StockLocation.WAREHOUSE))));
+        stockAdjustmentService.createStockAdjustment(CreateStockAdjustmentRequest.builder()
+            .reason("Warehouse stock used")
+            .items(List.of(StockAdjustmentItemRequest.builder()
+                .itemSku(item.getSku())
+                .changeQuantity(new BigDecimal("0.0001"))
+                .actionType(StockAdjustmentActionType.REMOVE)
+                .stockLocation(StockLocation.WAREHOUSE)
+                .build()))
+            .build());
+
+        assertThatThrownBy(() -> goodsReceiptService.cancelGoodsReceipt(created.getCode(),
+            CancelGoodsReceiptRequest.builder().reason("Cancelled in test").build()))
+            .isInstanceOfSatisfying(BusinessException.class, error -> {
+                assertThat(error.getErrorCode()).isEqualTo(ErrorCode.GOODS_RECEIPT_INSUFFICIENT_STOCK);
+                assertThat(error.getMessage()).contains("WAREHOUSE", item.getSku());
+            });
+        assertThat(itemRepository.findById(item.getId()).orElseThrow()).satisfies(updated -> {
+            assertThat(updated.getStockStore()).isEqualByComparingTo("1.3210");
+            assertThat(updated.getStockWarehouse()).isEqualByComparingTo("3.4320");
+        });
+        assertThat(stockMovementRepository.findBySourceTypeAndSourceId(
+            MovementSourceType.GOODS_RECEIPT_CANCELLATION, created.getId())).isEmpty();
+        GoodsReceiptResponse after = goodsReceiptService.getGoodsReceiptDetails(created.getCode());
+        assertThat(after.getStatus()).isEqualTo(GoodsReceiptStatus.POSTED);
+        assertThat(after.getCancelledAt()).isNull();
+        assertThat(supplierService.getOutstandingBalance(supplier.getCode()).getOutstandingAmount())
+            .isEqualByComparingTo(created.getTotalAmount());
+    }
+
+    @Test
+    void reactivatedSupplierKeepsIdentityAndHistoryAndCanReceiveNewStock() {
+        authenticate();
+        var supplierRequest = CreateSupplierRequest.builder()
+            .code("GR-REACTIVATE-" + UUID.randomUUID())
+            .name("Reactivation test supplier")
+            .contactNumber("021-555-0123")
+            .address("Jakarta test address")
+            .build();
+        supplierService.createSupplier(supplierRequest);
+        var original = supplierService.getSupplierDetails(supplierRequest.getCode());
+        Long supplierId = supplierRepository.findByCode(original.getCode()).orElseThrow().getId();
+        Item item = fractionalItem("RECEIPT-REACTIVATION", "0.0000", "0.0000");
+        var receiptRequest = request(original.getCode(), List.of(
+            line(item.getSku(), "0.5000", "4.0000", StockLocation.STORE)));
+        var historical = goodsReceiptService.createGoodsReceipt("receipt-" + UUID.randomUUID(), receiptRequest);
+        var activeSearch = FilterSupplierRequest.builder().query(original.getCode()).build();
+        var pageable = PageRequest.of(0, 10);
+
+        assertThat(supplierService.setSupplierActive(original.getCode(), false).isActive()).isFalse();
+        assertThat(supplierService.filterSuppliers(activeSearch, pageable)).isEmpty();
+        assertThat(supplierService.filterSuppliers(
+            FilterSupplierRequest.builder().query(original.getCode()).active(false).build(), pageable))
+            .hasSize(1);
+        assertThatThrownBy(() -> supplierService.createSupplier(supplierRequest))
+            .isInstanceOfSatisfying(BusinessException.class, error ->
+                assertThat(error.getErrorCode()).isEqualTo(ErrorCode.SUPPLIER_CODE_ALREADY_EXISTS));
+        assertThatThrownBy(() -> goodsReceiptService.createGoodsReceipt("receipt-" + UUID.randomUUID(), receiptRequest))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("Supplier must be active");
+
+        var reactivated = supplierService.setSupplierActive(original.getCode(), true);
+        assertThat(reactivated.isActive()).isTrue();
+        assertThat(reactivated).usingRecursiveComparison().ignoringFields("updatedAt", "updatedBy")
+            .isEqualTo(original);
+        activeSearch.setActive(true);
+        assertThat(supplierService.filterSuppliers(activeSearch, pageable))
+            .extracting(supplier -> supplier.getCode()).containsExactly(original.getCode());
+        assertThat(supplierRepository.findByCode(reactivated.getCode()).orElseThrow().getId())
+            .isEqualTo(supplierId);
+        assertThat(goodsReceiptService.getGoodsReceiptDetails(historical.getCode()).getSupplierId())
+            .isEqualTo(supplierId);
+        assertThat(goodsReceiptService.createGoodsReceipt("receipt-" + UUID.randomUUID(), receiptRequest).getSupplierId())
+            .isEqualTo(supplierId);
     }
 
     @Test
@@ -362,11 +651,13 @@ class GoodsReceiptPostgreSqlIntegrationTest {
             .collect(java.util.stream.Collectors.toMap(
                 GoodsReceiptResponse::getCode, receipt -> receipt));
         assertThat(byCode.get(unpaid.getCode())).satisfies(receipt -> {
+            assertThat(receipt.isCanCancel()).isTrue();
             assertThat(receipt.getPaymentStatus()).isEqualTo(SupplierPaymentStatus.UNPAID);
             assertThat(receipt.getPaidAmount()).isEqualByComparingTo("0.0000");
             assertThat(receipt.getOutstandingAmount()).isEqualByComparingTo("100.0000");
         });
         assertThat(byCode.get(partial.getCode())).satisfies(receipt -> {
+            assertThat(receipt.isCanCancel()).isFalse();
             assertThat(receipt.getPaymentStatus()).isEqualTo(SupplierPaymentStatus.PARTIALLY_PAID);
             assertThat(receipt.getPaidAmount()).isEqualByComparingTo("40.0000");
             assertThat(receipt.getOutstandingAmount()).isEqualByComparingTo("60.0000");
@@ -377,11 +668,13 @@ class GoodsReceiptPostgreSqlIntegrationTest {
             assertThat(receipt.getOutstandingAmount()).isEqualByComparingTo("0.0000");
         });
         assertThat(byCode.get(voided.getCode())).satisfies(receipt -> {
+            assertThat(receipt.isCanCancel()).isFalse();
             assertThat(receipt.getPaymentStatus()).isEqualTo(SupplierPaymentStatus.UNPAID);
             assertThat(receipt.getPaidAmount()).isEqualByComparingTo("0.0000");
             assertThat(receipt.getOutstandingAmount()).isEqualByComparingTo("100.0000");
         });
         assertThat(byCode.get(cancelled.getCode())).satisfies(receipt -> {
+            assertThat(receipt.isCanCancel()).isFalse();
             assertThat(receipt.getStatus()).isEqualTo(GoodsReceiptStatus.CANCELLED);
             assertThat(receipt.getOutstandingAmount()).isEqualByComparingTo("0.0000");
         });

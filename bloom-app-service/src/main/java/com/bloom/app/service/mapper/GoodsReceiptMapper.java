@@ -13,5 +13,7 @@ public interface GoodsReceiptMapper {
     @Mapping(target = "paidAmount", ignore = true)
     @Mapping(target = "outstandingAmount", ignore = true)
     @Mapping(target = "paymentStatus", ignore = true)
+    @Mapping(target = "initialPayment", ignore = true)
+    @Mapping(target = "canCancel", ignore = true)
     GoodsReceiptResponse toResponse(GoodsReceipt goodsReceipt);
 }

@@ -16,6 +16,9 @@ import java.time.LocalDate;
 public class FilterGoodsReceiptRequest {
     private String code;
 
+    @Size(max = 100, message = "Exact receipt code must not exceed 100 characters")
+    private String exactCode;
+
     @Size(
         max = SupplierCodePolicy.MAX_LENGTH,
         message = "Supplier code filter must not exceed "

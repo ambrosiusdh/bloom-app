@@ -2,6 +2,7 @@ package com.bloom.app.api.dto.response.goodsreceipt;
 
 import com.bloom.app.domain.enums.GoodsReceiptStatus;
 import com.bloom.app.domain.enums.SupplierPaymentStatus;
+import com.bloom.app.api.dto.response.supplierpayment.SupplierPaymentResponse;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -27,7 +28,10 @@ public class GoodsReceiptResponse {
     private BigDecimal paidAmount;
     private BigDecimal outstandingAmount;
     private SupplierPaymentStatus paymentStatus;
+    // Expanded on create/replay/submission lookup; detail/list use payment history.
+    private SupplierPaymentResponse initialPayment;
     private GoodsReceiptStatus status;
+    private boolean canCancel;
     private String description;
     private Instant cancelledAt;
     private String cancelledBy;

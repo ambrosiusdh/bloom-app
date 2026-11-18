@@ -24,11 +24,12 @@ public class SupplierDebtCalculator {
         return money(supplierPaymentRepository.sumValidAmountByReceiptId(receiptId));
     }
 
-    public Map<Long, BigDecimal> validPaidAmounts(Collection<Long> receiptIds) {
+    // A key is present even if all payment records for that receipt have been voided.
+    public Map<Long, BigDecimal> paidAmountsWithHistory(Collection<Long> receiptIds) {
         if (receiptIds == null || receiptIds.isEmpty()) {
             return Collections.emptyMap();
         }
-        return supplierPaymentRepository.sumValidAmountsByReceiptIds(receiptIds).stream()
+        return supplierPaymentRepository.summarizePaymentHistoryByReceiptIds(receiptIds).stream()
             .collect(Collectors.toMap(
                 ReceiptPaymentTotal::getReceiptId,
                 total -> money(total.getPaidAmount()),
@@ -45,6 +46,7 @@ public class SupplierDebtCalculator {
         response.setPaidAmount(normalizedPaid);
         response.setOutstandingAmount(outstanding);
         response.setPaymentStatus(status(receipt.getTotalAmount(), normalizedPaid));
+        response.setCanCancel(receipt.getStatus() == GoodsReceiptStatus.POSTED && paidAmount == null);
         return response;
     }
 

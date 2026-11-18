@@ -1,6 +1,10 @@
 package com.bloom.app.service.impl;
 
 import com.bloom.app.api.dto.request.goodsreceipt.FilterGoodsReceiptRequest;
+import com.bloom.app.api.dto.request.goodsreceipt.CreateGoodsReceiptRequest;
+import com.bloom.app.api.dto.request.goodsreceipt.CreateGoodsReceiptItemRequest;
+import com.bloom.app.domain.enums.StockLocation;
+import com.bloom.app.domain.enums.GoodsReceiptStatus;
 import com.bloom.app.api.dto.response.goodsreceipt.GoodsReceiptResponse;
 import com.bloom.app.domain.model.GoodsReceipt;
 import com.bloom.app.domain.properties.BloomProperties;
@@ -21,6 +25,8 @@ import org.springframework.data.jpa.domain.Specification;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.Instant;
+import java.util.Optional;
 import java.util.List;
 import java.util.Map;
 
@@ -34,6 +40,30 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class GoodsReceiptFilterValidationTest {
+    @Test
+    void automaticCodeReplayPreservesThePreCustomCodePersistedRequestHash() {
+        GoodsReceiptRepository repository = mock(GoodsReceiptRepository.class);
+        GoodsReceiptMapper mapper = mock(GoodsReceiptMapper.class);
+        SupplierDebtCalculator calculator = mock(SupplierDebtCalculator.class);
+        GoodsReceiptServiceImpl service = service(repository, mapper, calculator);
+        // Golden hash from the existing protocol, before code became an optional request field.
+        GoodsReceipt existing = GoodsReceipt.builder().id(12L).code("GR/VIII-2026/0012")
+            .createRequestHash("c9373b158e07748cf545dce5d2fefa412c91b67e927eb8f94756247fa736d197")
+            .status(GoodsReceiptStatus.POSTED).build();
+        when(repository.findByCreateIdempotencyKey("persisted-key")).thenReturn(Optional.of(existing));
+        when(mapper.toResponse(existing)).thenReturn(GoodsReceiptResponse.builder().id(12L).build());
+        when(calculator.paidAmountsWithHistory(List.of(12L))).thenReturn(Map.of());
+        when(calculator.apply(any(), eq(existing), any())).thenAnswer(invocation -> invocation.getArgument(0));
+        var request = CreateGoodsReceiptRequest.builder().supplierCode("LEGACY-SUP")
+            .receivedDate(Instant.parse("2026-08-25T10:00:00Z")).description("legacy hash")
+            .items(List.of(CreateGoodsReceiptItemRequest.builder().itemSku("LEGACY-SKU")
+                .quantity(new BigDecimal("1.25")).purchasePrice(new BigDecimal("2"))
+                .stockLocation(StockLocation.STORE).build())).build();
+
+        assertThat(service.createGoodsReceipt("persisted-key", request).getId()).isEqualTo(12L);
+        verify(repository).findByCreateIdempotencyKey("persisted-key");
+    }
+
     @Test
     void invertedCalendarRangeFailsBeforeRepositoryAccess() {
         GoodsReceiptRepository repository = mock(GoodsReceiptRepository.class);
@@ -90,7 +120,7 @@ class GoodsReceiptFilterValidationTest {
             .thenReturn(new PageImpl<>(List.of(second, first), pageable, 2));
         when(repository.findReadModelsByIdIn(List.of(2L, 1L)))
             .thenReturn(List.of(first, second));
-        when(debtCalculator.validPaidAmounts(List.of(2L, 1L)))
+        when(debtCalculator.paidAmountsWithHistory(List.of(2L, 1L)))
             .thenReturn(Map.of(2L, new BigDecimal("4.0000")));
         when(mapper.toResponse(second)).thenReturn(
             GoodsReceiptResponse.builder().id(2L).code("GR-2").build());
@@ -104,7 +134,7 @@ class GoodsReceiptFilterValidationTest {
         assertThat(response.getContent()).extracting(GoodsReceiptResponse::getCode)
             .containsExactly("GR-2", "GR-1");
         verify(repository).findReadModelsByIdIn(List.of(2L, 1L));
-        verify(debtCalculator).validPaidAmounts(List.of(2L, 1L));
+        verify(debtCalculator).paidAmountsWithHistory(List.of(2L, 1L));
     }
 
     private GoodsReceiptServiceImpl service(

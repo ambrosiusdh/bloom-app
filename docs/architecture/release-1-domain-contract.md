@@ -316,6 +316,83 @@ Only `POST /api/stock-adjustments` returns the posting result wrapper. List and 
 
 The concrete `StockMovementResponse` also retains its existing `item` field. No persisted idempotency key is approved for stock-adjustment POST in Release 1. A client must disable duplicate submission while a request is pending and must not automatically retry after an ambiguous timeout.
 
+## Stock transfer API contract
+
+`POST /api/stock-transfers` accepts a shared `sourceLocation` and `destinationLocation`
+(`STORE` or `WAREHOUSE`), an optional `description` (note, maximum 255 characters), and
+`lines: [{itemSku, quantity, unitOfMeasure}]`. A single-item transfer uses the same
+one-element array as before. Quantities can be JSON decimal numbers or decimal strings.
+`Idempotency-Key` remains required and is trimmed, nonblank, and at most 100 characters.
+
+All lines are validated before generating a reference or writing balances, transfers,
+lines, or movements. Locations must differ; trimmed SKUs must be distinct and identify
+active items; the supplied UOM must equal the item's base UOM. Quantities must be
+positive, have at most four decimal places, respect the item's fractional setting,
+and fit `NUMERIC(19,4)` (maximum `999999999999999.9999`). Source stock must cover each
+line, and resulting destination stock must fit the same numeric range. Item rows are
+locked by ascending ID. Every line receives one source OUT and one destination IN
+movement, with `sourceType=TRANSFER`, `sourceId=parent.id`, and
+`referenceNo=parent.code`. All writes share one transaction, including rollback when
+a movement write fails. Combined stock per item is preserved.
+
+The 201 response is the existing `{success,message,code,data}` envelope. `data` contains
+`id`, `code` (parent reference), `requestKey`, `sourceLocation`, `destinationLocation`,
+`description`, `createdBy`, `createdAt`, `lines`, and the additive `movements` array.
+Each line contains `id`, `itemId`, immutable `itemSku`, `itemName`, `unitOfMeasure`,
+and `quantity` snapshots. Each movement uses `StockMovementResponse`: `id`, `item`,
+`sourceType`, `sourceId`, `movementType`, `adjustmentActionType`, `location`, `quantity`,
+`qtyBefore`, `qtyAfter`, `referenceNo`, `createdBy`, and `createdAt`, ordered by ID.
+The nested movement `item` is current item metadata; use transfer-line snapshots for
+historical display. Created lines are persisted in ascending item-ID order, so clients
+must match results by item rather than assume request-array order. Old parents and
+single-line transfers remain readable, including
+when their items have since been renamed or deactivated. A parent with no associated
+ledger rows returns `movements: []`; the API does not fabricate missing history.
+
+`GET /api/stock-transfers/details?code=<URL-encoded reference>` returns that detail in
+`data`, or 404 when absent. A transfer movement's `referenceNo` resolves through this
+endpoint; `sourceId` is the same persisted parent ID. `GET /api/stock-transfers` returns
+`data` as a Spring Page of summaries (`id`, `code`, locations, `description`, `lineCount`,
+creator, timestamp). Supported filters: `code`, `itemId`, `sourceLocation`,
+`destinationLocation`, `createdFrom`, `createdTo`; request `page` is one-based and
+response `data.number` is zero-based. Ordering is `createdAt DESC, id DESC`.
+
+Business validation returns HTTP 400, preserving a readable message and adding indexed
+errors. Validation stops at the first business failure; correct it before resubmission:
+
+```json
+{
+  "success": false,
+  "code": 400,
+  "errorType": "StockTransferValidationException",
+  "message": "Insufficient stock for item CABLE at STORE: available 2.0000, requested 3",
+  "errors": [{
+    "field": "lines[1].quantity",
+    "lineIndex": 1,
+    "itemSku": "CABLE",
+    "code": "INSUFFICIENT_STOCK",
+    "message": "Insufficient stock for item CABLE at STORE: available 2.0000, requested 3"
+  }]
+}
+```
+
+`lineIndex` is zero-based and null for shared fields. Business codes include `REQUIRED`,
+`TOO_LONG`, `SAME_LOCATION`, `DUPLICATE_ITEM`, `ITEM_NOT_FOUND`, `ITEM_INACTIVE`,
+`UNIT_MISMATCH`, `INVALID_QUANTITY`, `QUANTITY_OUT_OF_RANGE`, `INSUFFICIENT_STOCK`,
+and `DESTINATION_STOCK_OVERFLOW`. Duplicate SKUs reach service validation so the
+affected line is identified. Existing Bean Validation retains HTTP 400 with
+`errorType: "ValidationFailed"` and `message: [{field,message}]`; clients must handle
+both formats. Unknown items now return indexed HTTP 400 rather than an unindexed 404.
+
+The existing explicit request-key design is preserved: canonical SHA-256 of shared
+locations, trimmed note, and SKU-sorted lines (trimmed SKU, normalized quantity, UOM),
+an advisory transaction lock per key, and a persisted unique key/hash. An identical
+key/payload resolves to the same parent; changed semantic payload returns HTTP 409
+`IdempotencyConflictException`. Movement `item` metadata may change between reads.
+This change adds no automatic retry behavior or broader retry guarantee. An ambiguous
+network outcome is not a confirmed rejection; clients retain the original key/payload
+for explicit recovery and must not automatically resubmit.
+
 ## Barcode PDF output contract
 
 `GET /api/items/barcode/category/{categoryCode}` returns a raw `application/pdf` download containing
@@ -361,7 +438,7 @@ For a `QRIS` sale, `Sale.paidAmount` is the externally confirmed settlement inpu
 
 ### Receipt and payment lifecycle
 
-Release 1 does not require a new receipt status enum. Its minimum lifecycle is:
+Goods receipts use `POSTED` and `CANCELLED`. Their lifecycle is:
 
 1. Validate a `GoodsReceipt`, all `GoodsReceiptItem` lines, the supplier, money, quantities, and stock locations.
 2. Persist the receipt and its lines, calculate its financial totals, and create its stock movements atomically.
@@ -369,6 +446,7 @@ Release 1 does not require a new receipt status enum. Its minimum lifecycle is:
 4. Record zero or more supplier payments against accounts payable using only `CASH`, `BANK_TRANSFER`, or `QRIS`.
 5. Each recorded supplier payment reduces the outstanding payable by its applied amount.
 6. A receipt is financially settled when its outstanding amount is zero; this is a derived condition and does not require a stored status.
+7. An authorized user may cancel a posted receipt with no recorded payment history through the audited reversal command below. A cancelled receipt contributes zero outstanding payable.
 
 ```text
 goods receipt total
@@ -383,7 +461,8 @@ supplier amount outstanding
 
 Only a `CASH` supplier payment reduces drawer cash. It must belong to the currently open `CashSession` and must be rejected when no session is open. `BANK_TRANSFER` and `QRIS` supplier payments have no physical drawer effect.
 
-The allocation rules for payments that cover more than one receipt, overpayments, and supplier credits are unresolved. Release 1 implementation must not invent those behaviors.
+Payments apply to one receipt and must not exceed its outstanding amount. Allocation across more
+than one receipt and supplier credits remain outside scope.
 
 The canonical supplier-payment routes carry the receipt code as a query parameter because receipt
 codes may contain `/`:
@@ -398,7 +477,50 @@ compatibility routes for existing clients with path-safe receipt codes. New clie
 query-parameter routes. Omitting the required `code` query parameter returns the normal HTTP 400
 request-validation response.
 
+### Supplier reactivation and unpaid receipt cancellation
+
+Both commands require an authenticated Bloom session, following the existing supplier and goods
+receipt access policy. Reactivate with `PATCH /api/suppliers/{code}/activation` and `{"active":true}`.
+The 200 response contains the same supplier with `data.active: true`; a missing supplier returns
+404 with `code: supplier_not_found`. Deactivation preserves the ID, code, contact details, and
+history. The code remains reserved while inactive. `GET /api/suppliers?active=false` finds inactive
+suppliers; the default and `active=true` search find active suppliers for new receipts.
+
+Cancel with `POST /api/goods-receipts/cancel?code=GR%2FIX-2026%2F0042` and
+`{"reason":"Receiving entry was duplicated"}`. Use a URL-encoded query value so `/` survives
+routing. No idempotency header is required. The old `POST /api/goods-receipts/{code}/cancel` remains
+available for path-safe codes. The reason is required and trimmed.
+
+`GoodsReceiptResponse.canCancel` is true for a `POSTED` receipt with no payment records. Even a
+voided payment makes a receipt ineligible; `paymentStatus: UNPAID` by itself is insufficient.
+Current stock is checked when the command runs. Rejections use the normal error response:
+
+| HTTP | `code` | Meaning |
+| --- | --- | --- |
+| 400 | Standard validation response | Missing/invalid code or missing/blank reason |
+| 404 | `goods_receipt_not_found` | The receipt does not exist |
+| 409 | `goods_receipt_has_payments` | A supplier payment was recorded, even if voided |
+| 409 | `goods_receipt_insufficient_stock` | Reversing the receipt would make an original location's stock negative |
+
+The 200 response keeps the original receipt ID, reference, lines, and financial totals and adds
+`status: CANCELLED`, `canCancel: false`, `cancellationReason`, `cancelledAt`, and `cancelledBy`.
+The receipt stops contributing to supplier and dashboard outstanding payables. It reports zero
+outstanding and retains its derived `paymentStatus: UNPAID`. Reversal movements use
+`GOODS_RECEIPT_CANCELLATION` and link to the original receipt ID and reference. They reverse the
+exact sum of the posted lines for each item and original location. A shortage rolls back every
+change. Cancellation and payment creation serialize on the receipt row, and retrying cancellation
+returns the original audit data without creating another reversal.
+
+Deploy the backend with Flyway V23 before the frontend. V23 replaces the cancellation trigger's
+function to include voided payments. It changes no existing records and requires no backfill.
+
 ### Goods-receipt calendar filter contract
+
+The [Round 4 receipt creation contract](../operations/round4-receipt-creation-contract.md) defines
+optional custom `code`, atomic optional `initialPayment`, expanded create/replay payment results,
+persisted retry protection, and the exact `exactCode` history filter. Automatic generation and
+unpaid creation remain defaults. That contract supersedes the earlier optional-feature exclusion
+for these capabilities; no historical data or prior migration is rewritten.
 
 `GET /api/goods-receipts` accepts optional `receivedDateFrom` and `receivedDateTo` as ISO calendar
 dates (`YYYY-MM-DD`), not `Instant` strings. The backend interprets those dates using the canonical
@@ -441,10 +563,10 @@ so their historical receipts are readable. The filter composes with `code`, `sup
 sorting behavior.
 
 Each page continues to return the existing `GoodsReceiptResponse`. Receipt read models are loaded in
-bulk for the selected page, and non-voided supplier payments are aggregated in one bounded query for
-all selected receipt IDs. The backend remains authoritative for `totalAmount`, `paidAmount`,
-`outstandingAmount`, and `paymentStatus`; cancelled-receipt and voided-payment semantics are
-unchanged, and clients do not aggregate payable balances from receipt rows.
+bulk for the selected page, and one bounded payment query distinguishes receipts with no payment
+history from receipts whose payments were all voided. The backend remains authoritative for
+`totalAmount`, `paidAmount`, `outstandingAmount`, `paymentStatus`, and `canCancel`; clients do not
+aggregate payable balances from receipt rows.
 
 ## Cash-session, sale, and expense contract
 
@@ -1260,7 +1382,7 @@ This matrix defines only mutability needed by the approved contract. Fields not 
 | `Item` | Ordinary master-data maintenance is outside this contract's mutability rules. `baseUnitOfMeasure` and `fractionalQuantityAllowed` may change only while the item has no movements. | Both measurement fields become immutable when the first `StockMovement` exists. `stockStore` and `stockWarehouse` are never directly maintained as master data. | Stock changes use `StockMovementService`. UOM or fractional-policy conversion is not a correction path in Release 1. |
 | `StockMovement` | Created once as part of a stock transaction. | Item, location, direction, quantity, source, and before/after balances are immutable after recording. | Record a compensating/correction movement through `StockMovementService`; retain the original. |
 | `Sale` / `SaleItem` | Created as one fully settled, `COMPLETED` sale transaction and linked to the open `CashSession`. | The session link, payment method, lines, quantities, unit-price snapshots, and calculated amounts are transaction facts after recording. | No sale correction mutation exists in Release 1; retain the posted sale and report `correctionStatus: NONE`. |
-| `GoodsReceipt` / `GoodsReceiptItem` | Created as one receipt transaction with stock movements and payable impact. | Supplier, receipt lines, quantities, purchase-price snapshots, totals, and resulting movements are transaction facts after recording. | Receipt cancellation/return behavior is unresolved; do not edit a recorded receipt to simulate it. |
+| `GoodsReceipt` / `GoodsReceiptItem` | Created as one receipt transaction with stock movements and payable impact. A posted receipt with no recorded payments can be cancelled. | Supplier, receipt lines, quantities, purchase-price snapshots, totals, and resulting movements are transaction facts after recording. | Cancel eligible receipts with compensating stock movements and audit metadata. Returns and corrections for receipts with payment history remain unresolved. |
 | Supplier payment record | Recorded with amount, method, payable application, and cash-session link when it is a drawer-cash payment. | Those financial facts are immutable after recording. | Payment reversal/void behavior is unresolved; do not delete or overwrite a recorded payment. |
 | `Supplier` | Supplier master data may be maintained independently of transaction facts. | Historical receipts and payments retain their transaction identity; the supplier's payable is not a directly editable balance. | Correct source receipts/payments through an approved audit path, not by overwriting debt. |
 | `CashSession` | An `OPEN` session may receive eligible sales and drawer-affecting records. Closing sets actual `closingCash`, `closedAt`, and `CLOSED`. | `openingCash` and `openedAt` are opening facts. A `CLOSED` session rejects new drawer-affecting records. | Reopen and post-close correction behavior is unresolved. |
@@ -1321,7 +1443,7 @@ The approved contract is sufficient for planning, but these decisions are requir
 
 1. The allowed `baseUnitOfMeasure` values and whether they are stored as an enum, controlled code, or another representation.
 2. Supplier-payment allocation across receipts, overpayment handling, and the supplier-payment void/reversal policy.
-3. Goods-receipt cancellation/return behavior.
+3. Goods-receipt returns and corrections for receipts with payment history.
 4. A future post-close expense-correction workflow that does not mutate a reconciled session.
 5. Cash-session reopen policy and authorization, if reopening is to exist at all.
 6. The React web client API contract beyond the sale checkout contract documented above, because that client is not present in this repository.

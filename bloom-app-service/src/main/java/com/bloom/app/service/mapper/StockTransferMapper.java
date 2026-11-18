@@ -19,6 +19,7 @@ public interface StockTransferMapper {
     @Mapping(target = "lines", ignore = true)
     StockTransfer createRequestToEntity(CreateStockTransferRequest request);
 
+    @Mapping(target = "movements", ignore = true)
     StockTransferResponse toResponse(StockTransfer transfer);
 
     StockTransferSummaryResponse toSummaryResponse(StockTransfer transfer);

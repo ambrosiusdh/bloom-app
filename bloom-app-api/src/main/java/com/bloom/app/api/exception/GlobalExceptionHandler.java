@@ -14,6 +14,7 @@ import com.bloom.app.domain.exception.InsufficientStockException;
 import com.bloom.app.domain.exception.ItemSkuAlreadyExistsException;
 import com.bloom.app.domain.exception.ResourceNotFoundException;
 import com.bloom.app.domain.exception.StockConcurrencyException;
+import com.bloom.app.domain.exception.StockTransferValidationException;
 import com.bloom.app.domain.exception.SupplierPaymentConflictException;
 import com.bloom.app.domain.exception.SupplierPaymentIdempotencyConflictException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -40,6 +41,17 @@ import java.util.Map;
 @RestControllerAdvice
 @Slf4j
 public class GlobalExceptionHandler {
+    @ExceptionHandler(StockTransferValidationException.class)
+    public ResponseEntity<?> handleStockTransferValidation(StockTransferValidationException ex) {
+        Map<String, Object> body = new HashMap<>();
+        body.put("success", false);
+        body.put("code", HttpStatus.BAD_REQUEST.value());
+        body.put("errorType", ex.getClass().getSimpleName());
+        body.put("message", ex.getMessage());
+        body.put("errors", ex.getErrors());
+        return ResponseEntity.badRequest().body(body);
+    }
+
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<?> handleValidationErrors(HttpServletRequest ignoredRequest, MethodArgumentNotValidException ex) {
         List<Map<String, String>> errors = new ArrayList<>();

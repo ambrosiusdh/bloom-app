@@ -6,6 +6,7 @@ import com.bloom.app.api.dto.request.goodsreceipt.CreateGoodsReceiptRequest;
 import com.bloom.app.api.dto.request.goodsreceipt.FilterGoodsReceiptRequest;
 import com.bloom.app.api.dto.request.supplierpayment.CreateSupplierPaymentRequest;
 import com.bloom.app.api.dto.response.goodsreceipt.GoodsReceiptResponse;
+import com.bloom.app.api.dto.response.supplierpayment.SupplierPaymentResponse;
 import com.bloom.app.domain.enums.DocumentType;
 import com.bloom.app.domain.enums.CashSessionStatus;
 import com.bloom.app.domain.enums.GoodsReceiptStatus;
@@ -15,6 +16,7 @@ import com.bloom.app.domain.exception.BusinessException;
 import com.bloom.app.domain.exception.CashSessionConflictException;
 import com.bloom.app.domain.exception.GoodsReceiptConflictException;
 import com.bloom.app.domain.exception.GoodsReceiptIdempotencyConflictException;
+import com.bloom.app.domain.exception.InsufficientStockException;
 import com.bloom.app.domain.exception.ResourceNotFoundException;
 import com.bloom.app.domain.model.GoodsReceipt;
 import com.bloom.app.domain.model.GoodsReceiptItem;
@@ -41,6 +43,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -86,7 +89,9 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
             String idempotencyKey, CreateGoodsReceiptRequest request) {
         String normalizedKey = normalizeIdempotencyKey(idempotencyKey);
         validateRequestShape(request);
+        String customCode = normalizeCustomCode(request.getCode());
         String requestHash = createRequestHash(request);
+        String initialPaymentKey = initialPaymentIdempotencyKey(normalizedKey, request.getInitialPayment());
 
         goodsReceiptRepository.lockCreateIdempotencyKey(normalizedKey);
         GoodsReceipt existing = goodsReceiptRepository
@@ -96,15 +101,19 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
             if (!existing.getCreateRequestHash().equals(requestHash)) {
                 throw new GoodsReceiptIdempotencyConflictException();
             }
-            return mapResponse(existing);
+            GoodsReceiptResponse replay = mapResponse(existing);
+            if (initialPaymentKey != null) {
+                replay.setInitialPayment(supplierPaymentService.findPaymentByIdempotencyKey(initialPaymentKey)
+                    .orElseThrow(() -> new IllegalStateException("Recorded initial payment is missing")));
+            }
+            return replay;
         }
 
-        String initialPaymentKey = initialPaymentIdempotencyKey(
-            normalizedKey, request.getInitialPayment());
         if (initialPaymentKey != null) {
             supplierPaymentService.lockIdempotencyKey(initialPaymentKey);
         }
         lockCashSessionForInitialPayment(request.getInitialPayment());
+        String receiptCode = reserveReceiptCode(customCode);
 
         String supplierCode = SupplierCodePolicy.normalize(request.getSupplierCode());
         Supplier supplier = supplierRepository.findByCodeForUpdate(supplierCode)
@@ -130,7 +139,7 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
         }
 
         GoodsReceipt receipt = GoodsReceipt.builder()
-            .code(documentCounterService.generateNextCode(DocumentType.GOODS_RECEIPT))
+            .code(receiptCode)
             .receivedDate(request.getReceivedDate())
             .supplier(supplier)
             .supplierNameSnapshot(supplier.getName())
@@ -170,10 +179,25 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
         receipt.setTotalAmount(CashMoneyUtil.requirePositive(
             receiptTotal.setScale(CashMoneyUtil.SCALE, RoundingMode.HALF_UP),
             "Goods receipt total"));
-        GoodsReceipt savedReceipt = goodsReceiptRepository.saveAndFlush(receipt);
+        GoodsReceipt savedReceipt;
+        try {
+            savedReceipt = goodsReceiptRepository.saveAndFlush(receipt);
+        } catch (DataIntegrityViolationException exception) {
+            // The unique constraint also protects against writers outside this service's advisory lock.
+            Throwable cause = exception;
+            while (cause != null) {
+                if (cause instanceof org.hibernate.exception.ConstraintViolationException constraint
+                        && "goods_receipts_code_key".equals(constraint.getConstraintName())) {
+                    throw new BusinessException(ErrorCode.GOODS_RECEIPT_CODE_ALREADY_EXISTS, receiptCode);
+                }
+                cause = cause.getCause();
+            }
+            throw exception;
+        }
         stockMovementService.recordGoodsReceiptPosting(savedReceipt);
+        SupplierPaymentResponse initialPayment = null;
         if (request.getInitialPayment() != null) {
-            supplierPaymentService.createPayment(
+            initialPayment = supplierPaymentService.createPayment(
                 savedReceipt.getCode(),
                 initialPaymentKey,
                 request.getInitialPayment()
@@ -181,7 +205,24 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
         }
 
         log.debug("Created and posted goods receipt {}", savedReceipt.getCode());
-        return mapResponse(savedReceipt);
+        GoodsReceiptResponse response = mapResponse(savedReceipt);
+        response.setInitialPayment(initialPayment);
+        return response;
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public GoodsReceiptResponse getGoodsReceiptSubmission(String idempotencyKey) {
+        String normalizedKey = normalizeIdempotencyKey(idempotencyKey);
+        // Wait behind a create already holding the submission lock before reading its committed result.
+        goodsReceiptRepository.lockCreateIdempotencyKey(normalizedKey);
+        GoodsReceipt receipt = goodsReceiptRepository.findByCreateIdempotencyKey(normalizedKey)
+            .orElseThrow(() -> new BusinessException(ErrorCode.GOODS_RECEIPT_SUBMISSION_NOT_FOUND));
+        GoodsReceiptResponse response = mapResponse(receipt);
+        response.setInitialPayment(supplierPaymentService.findPaymentByIdempotencyKey(
+            initialPaymentIdempotencyKey(normalizedKey))
+            .filter(payment -> receipt.getId().equals(payment.getReceiptId())).orElse(null));
+        return response;
     }
 
     @Override
@@ -194,8 +235,7 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
         }
         String reason = normalizeRequired(request.getReason(), "Cancellation reason");
         GoodsReceipt receipt = goodsReceiptRepository.findByCodeForUpdate(normalizedCode)
-            .orElseThrow(() -> new ResourceNotFoundException(
-                ErrorCode.GOODS_RECEIPT_NOT_FOUND.formatMessage(normalizedCode)));
+            .orElseThrow(() -> new BusinessException(ErrorCode.GOODS_RECEIPT_NOT_FOUND, normalizedCode));
 
         if (receipt.getStatus() == GoodsReceiptStatus.CANCELLED) {
             return mapResponse(receipt);
@@ -204,10 +244,8 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
             throw new GoodsReceiptConflictException(
                 "Only a posted goods receipt can be cancelled: " + normalizedCode);
         }
-        if (supplierDebtCalculator.validPaidAmount(receipt.getId()).signum() > 0) {
-            throw new GoodsReceiptConflictException(
-                "Goods receipt cannot be cancelled while it has active payments: "
-                    + normalizedCode);
+        if (receiptPaymentTotal(receipt) != null) {
+            throw new BusinessException(ErrorCode.GOODS_RECEIPT_HAS_PAYMENTS, normalizedCode);
         }
 
         List<Long> itemIds = receipt.getItems().stream()
@@ -223,13 +261,17 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
         }
         receipt.getItems().forEach(line -> line.setItem(lockedItems.get(line.getItem().getId())));
 
-        stockMovementService.recordGoodsReceiptCancellation(receipt);
+        try {
+            stockMovementService.recordGoodsReceiptCancellation(receipt);
+        } catch (InsufficientStockException exception) {
+            throw new BusinessException(ErrorCode.GOODS_RECEIPT_INSUFFICIENT_STOCK, exception.getMessage());
+        }
         receipt.setStatus(GoodsReceiptStatus.CANCELLED);
         receipt.setCancellationReason(reason);
         receipt.setCancelledAt(Instant.now().truncatedTo(ChronoUnit.MICROS));
         receipt.setCancelledBy(currentActorProvider.username());
         GoodsReceipt savedReceipt = goodsReceiptRepository.saveAndFlush(receipt);
-        return mapResponse(savedReceipt);
+        return mapResponse(savedReceipt, null);
     }
 
     @Override
@@ -267,12 +309,12 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
             .findReadModelsByIdIn(receiptIds)
             .stream()
             .collect(Collectors.toMap(GoodsReceipt::getId, receipt -> receipt));
-        Map<Long, BigDecimal> paidByReceipt = supplierDebtCalculator.validPaidAmounts(
+        Map<Long, BigDecimal> paidByReceipt = supplierDebtCalculator.paidAmountsWithHistory(
             receiptIds);
         List<GoodsReceiptResponse> responses = receiptIds.stream()
             .map(id -> requireReadModel(readModelsById, id))
             .map(receipt -> mapResponse(
-                receipt, paidByReceipt.getOrDefault(receipt.getId(), BigDecimal.ZERO)))
+                receipt, paidByReceipt.get(receipt.getId())))
             .collect(Collectors.toList());
         return new PageImpl<>(responses, pageable, page.getTotalElements());
     }
@@ -289,6 +331,7 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
         }
         return FilterGoodsReceiptRequest.builder()
             .code(request.getCode())
+            .exactCode(normalizeCustomCode(request.getExactCode()))
             .supplierCode(SupplierCodePolicy.normalizeOptional(supplierCode))
             .supplierName(request.getSupplierName())
             .receivedDateFrom(request.getReceivedDateFrom())
@@ -368,6 +411,12 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
                 updateHashField(digest, canonicalDecimal(line.getQuantity()));
                 updateHashField(digest, canonicalDecimal(line.getPurchasePrice()));
             }
+            // Preserve persisted hashes for existing automatic-code submissions.
+            String customCode = normalizeCustomCode(request.getCode());
+            if (customCode != null) {
+                updateHashField(digest, "CUSTOM_RECEIPT_CODE");
+                updateHashField(digest, customCode);
+            }
             return HexFormat.of().formatHex(digest.digest());
         } catch (NoSuchAlgorithmException exception) {
             throw new IllegalStateException("SHA-256 is not available", exception);
@@ -391,6 +440,45 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
 
     private String normalizeOptional(String value) {
         return value == null || value.isBlank() ? null : value.trim();
+    }
+
+    private String normalizeCustomCode(String code) {
+        if (code == null) {
+            return null;
+        }
+        if (code.length() > MAX_RECEIPT_CODE_LENGTH) {
+            throw new BusinessException(ErrorCode.GOODS_RECEIPT_CODE_INVALID,
+                "Receipt code must not exceed 100 characters (including surrounding whitespace)");
+        }
+        String normalized = code.strip();
+        if (normalized.isEmpty()) {
+            throw new BusinessException(ErrorCode.GOODS_RECEIPT_CODE_INVALID,
+                "Receipt code must not be blank. Omit code to generate one automatically.");
+        }
+        if (normalized.codePoints().anyMatch(character -> Character.isWhitespace(character)
+                || Character.isSpaceChar(character) || Character.isISOControl(character))) {
+            throw new BusinessException(ErrorCode.GOODS_RECEIPT_CODE_INVALID,
+                "Receipt code must not contain embedded whitespace or control characters");
+        }
+        return normalized;
+    }
+
+    private String reserveReceiptCode(String customCode) {
+        if (customCode != null) {
+            goodsReceiptRepository.lockReceiptCode(customCode);
+            if (goodsReceiptRepository.existsByCode(customCode)) {
+                throw new BusinessException(ErrorCode.GOODS_RECEIPT_CODE_ALREADY_EXISTS, customCode);
+            }
+            return customCode;
+        }
+        // A user may reserve a future generated reference. Skip it rather than failing automatic creation.
+        while (true) {
+            String generated = documentCounterService.generateNextCode(DocumentType.GOODS_RECEIPT);
+            goodsReceiptRepository.lockReceiptCode(generated);
+            if (!goodsReceiptRepository.existsByCode(generated)) {
+                return generated;
+            }
+        }
     }
 
     private void validateInitialPayment(CreateSupplierPaymentRequest payment) {
@@ -433,6 +521,10 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
         if (initialPayment == null) {
             return null;
         }
+        return initialPaymentIdempotencyKey(receiptIdempotencyKey);
+    }
+
+    private String initialPaymentIdempotencyKey(String receiptIdempotencyKey) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] hash = digest.digest(receiptIdempotencyKey.getBytes(StandardCharsets.UTF_8));
@@ -443,7 +535,11 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
     }
 
     private GoodsReceiptResponse mapResponse(GoodsReceipt receipt) {
-        return mapResponse(receipt, supplierDebtCalculator.validPaidAmount(receipt.getId()));
+        return mapResponse(receipt, receiptPaymentTotal(receipt));
+    }
+
+    private BigDecimal receiptPaymentTotal(GoodsReceipt receipt) {
+        return supplierDebtCalculator.paidAmountsWithHistory(List.of(receipt.getId())).get(receipt.getId());
     }
 
     private GoodsReceiptResponse mapResponse(GoodsReceipt receipt, BigDecimal paidAmount) {

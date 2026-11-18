@@ -19,6 +19,8 @@ import com.bloom.app.domain.enums.PaymentType;
 import com.bloom.app.domain.enums.StockLocation;
 import com.bloom.app.domain.enums.SupplierPaymentMethod;
 import com.bloom.app.domain.enums.SupplierPaymentStatus;
+import com.bloom.app.domain.error.ErrorCode;
+import com.bloom.app.domain.exception.BusinessException;
 import com.bloom.app.domain.exception.SupplierPaymentConflictException;
 import com.bloom.app.domain.exception.SupplierPaymentIdempotencyConflictException;
 import com.bloom.app.domain.exception.CashSessionConflictException;
@@ -39,6 +41,9 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.domain.PageRequest;
@@ -214,8 +219,151 @@ class SupplierPaymentPostgreSqlIntegrationTest {
         assertThat(created.getPaidAmount()).isEqualByComparingTo("25.0000");
         assertThat(created.getOutstandingAmount()).isEqualByComparingTo("75.0000");
         assertThat(replay.getId()).isEqualTo(created.getId());
+        assertThat(created.getInitialPayment()).isNotNull();
+        assertThat(created.getInitialPayment().getPaymentReference())
+            .isEqualTo("SUPPLIER-PAYMENT-" + created.getInitialPayment().getId());
+        assertThat(replay.getInitialPayment().getId()).isEqualTo(created.getInitialPayment().getId());
+        assertThat(replay.getInitialPayment().getReference()).isEqualTo("REF-BANK_TRANSFER");
+        var resolved = goodsReceiptService.getGoodsReceiptSubmission(receiptKey);
+        assertThat(resolved.getId()).isEqualTo(created.getId());
+        assertThat(resolved.getInitialPayment().getId()).isEqualTo(created.getInitialPayment().getId());
+        assertThat(resolved.getInitialPayment().getPaymentReference())
+            .isEqualTo(created.getInitialPayment().getPaymentReference());
         assertThat(supplierPaymentService.getReceiptPaymentHistory(
             created.getCode(), PageRequest.of(0, 10)).getTotalElements()).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(SupplierPaymentMethod.class)
+    void initialPaymentWithCustomSlashCodeUsesExistingDrawerAndAuditRules(SupplierPaymentMethod method) {
+        var session = cashSessionService.openSession(OpenCashSessionRequest.builder()
+            .openingCash(new BigDecimal("1000.0000")).build());
+        Supplier supplier = supplier();
+        var request = receiptRequest(supplier, payment("25.1234", method));
+        request.setCode("Payment/" + method + "/" + UUID.randomUUID());
+        String requestKey = key("custom-initial");
+        GoodsReceiptResponse created = goodsReceiptService.createGoodsReceipt(requestKey, request);
+        GoodsReceiptResponse replay = goodsReceiptService.createGoodsReceipt(requestKey, request);
+
+        assertThat(created.getTotalAmount()).isEqualByComparingTo("100.0000");
+        assertThat(created.getPaidAmount()).isEqualByComparingTo("25.1234");
+        assertThat(created.getOutstandingAmount()).isEqualByComparingTo("74.8766");
+        assertThat(created.getPaymentStatus()).isEqualTo(SupplierPaymentStatus.PARTIALLY_PAID);
+        var initial = created.getInitialPayment();
+        assertThat(initial.getReceiptCode()).isEqualTo(request.getCode());
+        assertThat(initial.getPaymentMethod()).isEqualTo(method);
+        assertThat(initial.getActor()).isEqualTo("admin");
+        assertThat(initial.getPaymentReference()).isEqualTo("SUPPLIER-PAYMENT-" + initial.getId());
+        assertThat(replay.getInitialPayment().getId()).isEqualTo(initial.getId());
+        assertThat(supplierPaymentService.getReceiptPaymentHistory(created.getCode(), PageRequest.of(0, 10)))
+            .hasSize(1).allSatisfy(payment -> {
+                assertThat(payment.getPaymentReference()).isEqualTo(initial.getPaymentReference());
+                assertThat(payment.getReceiptCode()).isEqualTo(request.getCode());
+            });
+        assertThat(supplierService.getOutstandingBalance(supplier.getCode()).getOutstandingAmount())
+            .isEqualByComparingTo("74.8766");
+        assertThat(cashSessionService.calculateExpectedCash(session.getId()).getExpectedClosingCash())
+            .isEqualByComparingTo(method == SupplierPaymentMethod.CASH ? "974.8766" : "1000.0000");
+        assertThat(jdbcTemplate.queryForObject(
+            "SELECT COUNT(*) FROM cash_movements WHERE source_id = ? AND movement_type = 'SUPPLIER_PAYMENT'",
+            Long.class, initial.getId())).isEqualTo(method == SupplierPaymentMethod.CASH ? 1L : 0L);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = SupplierPaymentMethod.class, names = {"QRIS", "BANK_TRANSFER"})
+    void fullInitialNoncashPaymentDoesNotRequireAnOpenDrawer(SupplierPaymentMethod method) {
+        assertThat(cashSessionService.getCurrentSession()).isEmpty();
+        GoodsReceiptResponse created = receipt(supplier(), payment("100.0000", method));
+        assertThat(created.getPaymentStatus()).isEqualTo(SupplierPaymentStatus.PAID);
+        assertThat(created.getOutstandingAmount()).isZero();
+        assertThat(created.getInitialPayment().getCashSessionId()).isNull();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0", "-0.0001", "1.00001", "1000000000000000"})
+    void invalidInitialAmountsLeaveNoReceiptStockOrPayment(String amount) {
+        Supplier supplier = supplier();
+        String key = key("invalid-initial-amount");
+        var request = receiptRequest(supplier, payment(amount, SupplierPaymentMethod.BANK_TRANSFER));
+        assertThatThrownBy(() -> goodsReceiptService.createGoodsReceipt(key, request))
+            .isInstanceOf(IllegalArgumentException.class);
+        assertPostingRolledBack(key, request.getItems().getFirst().getItemSku());
+        assertThat(supplierService.getOutstandingBalance(supplier.getCode()).getOutstandingAmount()).isZero();
+    }
+
+    @Test
+    void initialCashPaymentPredatingSessionRollsBackBusinessFactsAndDrawer() {
+        var session = cashSessionService.openSession(OpenCashSessionRequest.builder()
+            .openingCash(new BigDecimal("1000.0000")).build());
+        var request = receiptRequest(supplier(), payment("10.0000", SupplierPaymentMethod.CASH));
+        request.getInitialPayment().setPaidAt(Instant.now().minusSeconds(60));
+        String key = key("predated-initial");
+        assertThatThrownBy(() -> goodsReceiptService.createGoodsReceipt(key, request))
+            .isInstanceOf(CashSessionConflictException.class);
+        assertPostingRolledBack(key, request.getItems().getFirst().getItemSku());
+        assertThat(cashSessionService.calculateExpectedCash(session.getId()).getExpectedClosingCash())
+            .isEqualByComparingTo("1000.0000");
+    }
+
+    @Test
+    void concurrentCustomCodeSubmissionsCreateOneReceiptAndOneStockEffect() throws Exception {
+        Supplier supplier = supplier();
+        var request = receiptRequest(supplier, null);
+        request.setCode("Concurrent/" + UUID.randomUUID());
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<Object> first = executor.submit(() -> runConcurrentOperation(ready, start,
+                () -> goodsReceiptService.createGoodsReceipt(key("custom-first"), request)));
+            Future<Object> second = executor.submit(() -> runConcurrentOperation(ready, start,
+                () -> goodsReceiptService.createGoodsReceipt(key("custom-second"), request)));
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            List<Object> results = List.of(first.get(20, TimeUnit.SECONDS), second.get(20, TimeUnit.SECONDS));
+            assertThat(results).filteredOn(GoodsReceiptResponse.class::isInstance).hasSize(1);
+            assertThat(results).filteredOn(BusinessException.class::isInstance).hasSize(1)
+                .allSatisfy(result -> assertThat(((BusinessException) result).getErrorCode())
+                    .isEqualTo(ErrorCode.GOODS_RECEIPT_CODE_ALREADY_EXISTS));
+            assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM goods_receipts WHERE code = ?",
+                Long.class, request.getCode())).isEqualTo(1L);
+            assertThat(itemRepository.findItemBySku(request.getItems().getFirst().getItemSku()).orElseThrow().getStockStore())
+                .isEqualByComparingTo("1.0000");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void simultaneousCreateReplaysReturnOnePersistedInitialPayment() throws Exception {
+        var request = receiptRequest(supplier(), payment("25.0000", SupplierPaymentMethod.QRIS));
+        request.setCode("Replay/" + UUID.randomUUID());
+        String creationKey = key("initial-replay");
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<Object> first = executor.submit(() -> runConcurrentOperation(ready, start,
+                () -> goodsReceiptService.createGoodsReceipt(creationKey, request)));
+            Future<Object> second = executor.submit(() -> runConcurrentOperation(ready, start,
+                () -> goodsReceiptService.createGoodsReceipt(creationKey, request)));
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            Object firstResult = first.get(20, TimeUnit.SECONDS);
+            Object secondResult = second.get(20, TimeUnit.SECONDS);
+            assertThat(firstResult).isInstanceOf(GoodsReceiptResponse.class);
+            assertThat(secondResult).isInstanceOf(GoodsReceiptResponse.class);
+            var firstReceipt = (GoodsReceiptResponse) firstResult;
+            var secondReceipt = (GoodsReceiptResponse) secondResult;
+            assertThat(secondReceipt.getId()).isEqualTo(firstReceipt.getId());
+            assertThat(secondReceipt.getInitialPayment().getId()).isEqualTo(firstReceipt.getInitialPayment().getId());
+            assertThat(supplierPaymentService.getReceiptPaymentHistory(firstReceipt.getCode(), PageRequest.of(0, 10)))
+                .hasSize(1);
+            assertThat(itemRepository.findItemBySku(request.getItems().getFirst().getItemSku()).orElseThrow().getStockStore())
+                .isEqualByComparingTo("1.0000");
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test
@@ -522,6 +670,8 @@ class SupplierPaymentPostgreSqlIntegrationTest {
             "UPDATE supplier_payments SET is_voided = TRUE WHERE id = ?", payment.getId()))
             .isInstanceOf(DataAccessException.class)
             .hasMessageContaining("complete first-time void");
+        supplierPaymentService.voidPayment(payment.getId(),
+            VoidSupplierPaymentRequest.builder().reason("Duplicate transfer").build());
         assertThatThrownBy(() -> jdbcTemplate.update(
             """
             UPDATE goods_receipts
@@ -532,7 +682,7 @@ class SupplierPaymentPostgreSqlIntegrationTest {
             Timestamp.from(Instant.now()),
             receipt.getId()))
             .isInstanceOf(DataAccessException.class)
-            .hasMessageContaining("active supplier payments");
+            .hasMessageContaining("recorded supplier payments");
 
         GoodsReceiptResponse cancelled = receipt(supplier, null);
         goodsReceiptService.cancelGoodsReceipt(cancelled.getCode(),
@@ -541,6 +691,56 @@ class SupplierPaymentPostgreSqlIntegrationTest {
             cancelled.getId(), supplier.getId(), "1.0000", key("cancelled-receipt")))
             .isInstanceOf(DataAccessException.class)
             .hasMessageContaining("is not posted");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void paymentAndCancellationCannotBothSucceedAgainstTheSameReceipt(boolean cancellationFirst) throws Exception {
+        GoodsReceiptResponse receipt = receipt(supplier(), null);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        try (Connection blocker = dataSource.getConnection()) {
+            blocker.setAutoCommit(false);
+            try (PreparedStatement statement = blocker.prepareStatement(
+                    "SELECT id FROM goods_receipts WHERE id = ? FOR UPDATE")) {
+                statement.setLong(1, receipt.getId());
+                statement.executeQuery().close();
+            }
+
+            Callable<Object> cancelOperation = () -> runOperation(() ->
+                goodsReceiptService.cancelGoodsReceipt(receipt.getCode(),
+                    CancelGoodsReceiptRequest.builder().reason("Concurrent cancellation").build()));
+            Callable<Object> paymentOperation = () -> runOperation(() ->
+                supplierPaymentService.createPayment(receipt.getCode(), key("cancel-race"),
+                    payment("25.0000", SupplierPaymentMethod.BANK_TRANSFER)));
+            Future<Object> first = executor.submit(cancellationFirst ? cancelOperation : paymentOperation);
+            assertThat(waitForLockWaiters(1)).isTrue();
+            Future<Object> second = executor.submit(cancellationFirst ? paymentOperation : cancelOperation);
+            assertThat(waitForLockWaiters(2)).isTrue();
+            blocker.rollback();
+
+            Object firstResult = first.get(20, TimeUnit.SECONDS);
+            Object secondResult = second.get(20, TimeUnit.SECONDS);
+            Object cancellationResult = cancellationFirst ? firstResult : secondResult;
+            Object paymentResult = cancellationFirst ? secondResult : firstResult;
+            assertThat(cancellationFirst ? cancellationResult : paymentResult)
+                .isInstanceOf(cancellationFirst ? GoodsReceiptResponse.class : SupplierPaymentResponse.class);
+            GoodsReceiptResponse persisted = goodsReceiptService.getGoodsReceiptDetails(receipt.getCode());
+            if (cancellationResult instanceof GoodsReceiptResponse cancelled) {
+                assertThat(cancelled.getStatus()).isEqualTo(GoodsReceiptStatus.CANCELLED);
+                assertThat(paymentResult).isInstanceOf(SupplierPaymentConflictException.class);
+                assertThat(persisted.getStatus()).isEqualTo(GoodsReceiptStatus.CANCELLED);
+                assertThat(persisted.getPaidAmount()).isZero();
+            } else {
+                assertThat(paymentResult).isInstanceOf(SupplierPaymentResponse.class);
+                assertThat(cancellationResult).isInstanceOfSatisfying(BusinessException.class, error ->
+                    assertThat(error.getErrorCode()).isEqualTo(ErrorCode.GOODS_RECEIPT_HAS_PAYMENTS));
+                assertThat(persisted.getStatus()).isEqualTo(GoodsReceiptStatus.POSTED);
+                assertThat(persisted.getPaidAmount()).isEqualByComparingTo("25.0000");
+            }
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test

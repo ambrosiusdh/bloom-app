@@ -11,6 +11,8 @@ import com.bloom.app.api.dto.request.goodsreceipt.FilterGoodsReceiptRequest;
 public interface GoodsReceiptService {
     GoodsReceiptResponse createGoodsReceipt(String idempotencyKey, CreateGoodsReceiptRequest request);
 
+    GoodsReceiptResponse getGoodsReceiptSubmission(String idempotencyKey);
+
     GoodsReceiptResponse cancelGoodsReceipt(String code, CancelGoodsReceiptRequest request);
 
     GoodsReceiptResponse getGoodsReceiptDetails(String code);

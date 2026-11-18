@@ -171,7 +171,7 @@ class PostgreSqlMigrationAndContextTest {
 
     @Test
     void appliesAllMigrationsAndRemovesOnlySupersededContracts() {
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("22");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("23");
 
         List<Map<String, Object>> stockRows = jdbcTemplate.queryForList("""
             SELECT sku, stock_store, stock_warehouse,
@@ -1005,7 +1005,11 @@ class PostgreSqlMigrationAndContextTest {
         );
 
         StockTransferResponse replayed = stockTransferService.createStockTransfer(requestKey, request);
-        assertThat(replayed).usingRecursiveComparison().isEqualTo(created);
+        // Transfer snapshots and ledger facts remain stable. The additive movement
+        // item field follows StockMovementResponse and contains current item metadata.
+        assertThat(replayed).usingRecursiveComparison()
+            .ignoringFieldsMatchingRegexes("movements.*\\.item.*")
+            .isEqualTo(created);
         assertThat(stockMovementRepository.findBySourceTypeAndSourceId(
             MovementSourceType.TRANSFER, saved.getId())).hasSize(4);
 
@@ -1116,7 +1120,9 @@ class PostgreSqlMigrationAndContextTest {
         }
 
         assertThat(results).extracting(StockTransferResponse::getId).containsOnly(results.getFirst().getId());
-        assertThat(results.get(1)).usingRecursiveComparison().isEqualTo(results.getFirst());
+        assertThat(results.get(1)).usingRecursiveComparison()
+            .ignoringFieldsMatchingRegexes("movements.*\\.item.updatedAt")
+            .isEqualTo(results.getFirst());
         StockTransfer transfer = stockTransferRepository.findByRequestKey(requestKey).orElseThrow();
         assertThat(stockMovementRepository.findBySourceTypeAndSourceId(
             MovementSourceType.TRANSFER, transfer.getId())).hasSize(2);

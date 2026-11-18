@@ -41,6 +41,9 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
+import java.util.Optional;
+
+import static com.bloom.app.service.mapper.SupplierPaymentMapper.paymentReference;
 
 @Service
 @RequiredArgsConstructor
@@ -74,12 +77,13 @@ public class SupplierPaymentServiceImpl implements SupplierPaymentService {
             return supplierPaymentMapper.toResponse(existing);
         }
 
-        goodsReceiptRepository.findHeaderByCode(prepared.receiptCode())
-            .orElseThrow(() -> new ResourceNotFoundException(
-                "Goods receipt not found: " + prepared.receiptCode()));
+        // Check existence without loading a potentially stale receipt into the persistence context.
+        if (!goodsReceiptRepository.existsByCode(prepared.receiptCode())) {
+            throw new ResourceNotFoundException("Goods receipt not found: " + prepared.receiptCode());
+        }
         CashSession cashSession = lockOpenCashSessionIfRequired(prepared);
         GoodsReceipt receipt = goodsReceiptRepository
-            .findPaymentHeaderByCodeForUpdate(prepared.receiptCode())
+            .findByCodeForUpdate(prepared.receiptCode())
             .orElseThrow(() -> new ResourceNotFoundException(
                 "Goods receipt not found: " + prepared.receiptCode()));
         return persistAgainstLockedReceipt(receipt, prepared, cashSession);
@@ -141,6 +145,13 @@ public class SupplierPaymentServiceImpl implements SupplierPaymentService {
         );
         return supplierPaymentRepository
             .findHistoryByReceiptId(receipt.getId(), effectivePageable)
+            .map(supplierPaymentMapper::toResponse);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Optional<SupplierPaymentResponse> findPaymentByIdempotencyKey(String idempotencyKey) {
+        return supplierPaymentRepository.findByIdempotencyKey(normalizeIdempotencyKey(idempotencyKey))
             .map(supplierPaymentMapper::toResponse);
     }
 
@@ -326,10 +337,6 @@ public class SupplierPaymentServiceImpl implements SupplierPaymentService {
         if (paymentId == null || paymentId <= 0) {
             throw new IllegalArgumentException("Supplier payment ID must be positive");
         }
-    }
-
-    private String paymentReference(Long paymentId) {
-        return "SUPPLIER-PAYMENT-" + paymentId;
     }
 
     private record PreparedPayment(

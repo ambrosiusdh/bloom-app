@@ -33,7 +33,12 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
 
 @Service
 @RequiredArgsConstructor
@@ -223,6 +228,10 @@ public class ExpenseServiceImpl implements ExpenseService {
         if (value.length() > MAX_TEXT_LENGTH) {
             throw new IllegalArgumentException(fieldName + " must not exceed 255 characters");
         }
+
+        String a = "abcdefg";
+        Character x = a.charAt(0);
+        char[] chars = a.toCharArray();
         return value;
     }
 
@@ -230,6 +239,14 @@ public class ExpenseServiceImpl implements ExpenseService {
         if (expenseId == null || expenseId <= 0) {
             throw new IllegalArgumentException("Expense ID must be positive");
         }
+
+        Map<String, List<String>> test = new HashMap<>();
+        String a = "asdasd";
+        char[] chars = a.toCharArray();
+        Arrays.sort(a.split(""));
+        test.put("x", new ArrayList<>());
+        test.get("x").add("ab");
+        String.valueOf(a.charAt(0));
     }
 
     private String expenseReference(Long expenseId) {
