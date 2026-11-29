@@ -39,19 +39,19 @@ public class Sale {
     @Column(nullable = false, unique = true)
     private String code;
 
-    @Column(nullable = false, precision = 19, scale = 4)
+    @Column(nullable = false, precision = 15, scale = 0)
     private BigDecimal subtotalAmount;
 
-    @Column(nullable = false, precision = 19, scale = 4)
+    @Column(nullable = false, precision = 15, scale = 0)
     private BigDecimal discountAmount;
 
-    @Column(nullable = false, precision = 19, scale = 4)
+    @Column(nullable = false, precision = 15, scale = 0)
     private BigDecimal totalAmount;
 
-    @Column(nullable = false, precision = 19, scale = 4)
+    @Column(nullable = false, precision = 15, scale = 0)
     private BigDecimal paidAmount;
 
-    @Column(nullable = false, precision = 19, scale = 4)
+    @Column(nullable = false, precision = 15, scale = 0)
     private BigDecimal changeAmount;
 
     private String description;

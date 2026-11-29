@@ -21,6 +21,7 @@ import com.bloom.app.service.util.SupplierDebtCalculator;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 
 import java.math.BigDecimal;
@@ -113,11 +114,12 @@ class GoodsReceiptFilterValidationTest {
         SupplierDebtCalculator debtCalculator = mock(SupplierDebtCalculator.class);
         GoodsReceiptServiceImpl service = service(repository, mapper, debtCalculator);
         PageRequest pageable = PageRequest.of(0, 2);
+        PageRequest sortedPageable = PageRequest.of(0, 2, Sort.by(Sort.Direction.DESC, "createdAt", "id"));
         GoodsReceipt second = GoodsReceipt.builder().id(2L).code("GR-2").build();
         GoodsReceipt first = GoodsReceipt.builder().id(1L).code("GR-1").build();
 
-        when(repository.findAll(any(Specification.class), eq(pageable)))
-            .thenReturn(new PageImpl<>(List.of(second, first), pageable, 2));
+        when(repository.findAll(any(Specification.class), eq(sortedPageable)))
+            .thenReturn(new PageImpl<>(List.of(second, first), sortedPageable, 2));
         when(repository.findReadModelsByIdIn(List.of(2L, 1L)))
             .thenReturn(List.of(first, second));
         when(debtCalculator.paidAmountsWithHistory(List.of(2L, 1L)))

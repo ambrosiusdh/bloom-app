@@ -17,13 +17,12 @@ public class CashReconciliationCalculator {
         CashMovementTotals totals = cashMovementRepository.sumAmountsBySession(session.getId());
         BigDecimal totalIn = normalized(totals.totalCashIn());
         BigDecimal totalOut = normalized(totals.totalCashOut());
-        BigDecimal expected = CashMoneyUtil.reconciliationBoundary(
-            session.getOpeningCash().add(totalIn).subtract(totalOut));
+        BigDecimal expected = CashMoneyUtil.exactRupiah(session.getOpeningCash()).add(totalIn).subtract(totalOut);
         return new Calculation(totalIn, totalOut, expected);
     }
 
     private BigDecimal normalized(BigDecimal total) {
-        return CashMoneyUtil.reconciliationBoundary(total == null ? BigDecimal.ZERO : total);
+        return total == null ? BigDecimal.ZERO : CashMoneyUtil.exactRupiah(total);
     }
 
     public record Calculation(

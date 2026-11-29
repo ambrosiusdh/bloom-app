@@ -38,11 +38,14 @@ import com.bloom.app.service.specification.GoodsReceiptSpecification;
 import com.bloom.app.service.util.CashMoneyUtil;
 import com.bloom.app.service.util.CurrentActorProvider;
 import com.bloom.app.service.util.SupplierDebtCalculator;
+import com.bloom.app.service.util.SupplierPaymentAmountValidator;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
@@ -68,6 +71,9 @@ import java.util.stream.Collectors;
 @Service
 @RequiredArgsConstructor
 public class GoodsReceiptServiceImpl implements GoodsReceiptService {
+    private static final Sort RECEIPT_ID_DESC = Sort.by(Sort.Order.desc("id"));
+    private static final Sort DEFAULT_HISTORY_SORT =
+        Sort.by(Sort.Order.desc("createdAt")).and(RECEIPT_ID_DESC);
     private static final int MAX_IDEMPOTENCY_KEY_LENGTH = 100;
     private static final int MAX_RECEIPT_CODE_LENGTH = 100;
 
@@ -159,9 +165,8 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
                 .setScale(InventoryQuantityValidator.MAX_SCALE, RoundingMode.UNNECESSARY);
             BigDecimal purchasePrice = CashMoneyUtil.requirePositive(
                 lineRequest.getPurchasePrice(), "Purchase price");
-            BigDecimal lineTotal = quantity.multiply(purchasePrice)
-                .setScale(CashMoneyUtil.SCALE, RoundingMode.HALF_UP);
-            CashMoneyUtil.requirePositive(lineTotal, "Goods receipt line total");
+            BigDecimal lineTotal = CashMoneyUtil.requirePositive(
+                CashMoneyUtil.lineAmount(quantity, purchasePrice), "Goods receipt line total after rounding");
 
             lines.add(GoodsReceiptItem.builder()
                 .goodsReceipt(receipt)
@@ -176,9 +181,7 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
         }
 
         receipt.setItems(lines);
-        receipt.setTotalAmount(CashMoneyUtil.requirePositive(
-            receiptTotal.setScale(CashMoneyUtil.SCALE, RoundingMode.HALF_UP),
-            "Goods receipt total"));
+        receipt.setTotalAmount(CashMoneyUtil.requirePositive(receiptTotal, "Goods receipt total"));
         GoodsReceipt savedReceipt;
         try {
             savedReceipt = goodsReceiptRepository.saveAndFlush(receipt);
@@ -296,10 +299,17 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
         }
         Specification<GoodsReceipt> spec = GoodsReceiptSpecification.filter(
             effectiveRequest, bloomProperties.getStoreZoneId());
-        Page<GoodsReceipt> page = goodsReceiptRepository.findAll(spec, pageable);
+        Sort sort = pageable.getSortOr(DEFAULT_HISTORY_SORT);
+        if (sort.getOrderFor("id") == null) {
+            sort = sort.and(RECEIPT_ID_DESC);
+        }
+        Pageable effectivePageable = pageable.isPaged()
+            ? PageRequest.of(pageable.getPageNumber(), pageable.getPageSize(), sort)
+            : Pageable.unpaged(sort);
+        Page<GoodsReceipt> page = goodsReceiptRepository.findAll(spec, effectivePageable);
 
         if (page.isEmpty()) {
-            return new PageImpl<>(List.of(), pageable, page.getTotalElements());
+            return new PageImpl<>(List.of(), effectivePageable, page.getTotalElements());
         }
 
         List<Long> receiptIds = page.getContent().stream()
@@ -316,7 +326,7 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
             .map(receipt -> mapResponse(
                 receipt, paidByReceipt.get(receipt.getId())))
             .collect(Collectors.toList());
-        return new PageImpl<>(responses, pageable, page.getTotalElements());
+        return new PageImpl<>(responses, effectivePageable, page.getTotalElements());
     }
 
     private FilterGoodsReceiptRequest normalizedFilters(FilterGoodsReceiptRequest request) {
@@ -485,7 +495,7 @@ public class GoodsReceiptServiceImpl implements GoodsReceiptService {
         if (payment == null) {
             return;
         }
-        CashMoneyUtil.requirePositive(payment.getAmount(), "Supplier payment amount");
+        SupplierPaymentAmountValidator.requirePositive(payment.getAmount());
         if (payment.getPaymentMethod() == null) {
             throw new IllegalArgumentException("Payment method is required");
         }

@@ -57,7 +57,7 @@ public class CashMovement {
     @Column(name = "reference_no", nullable = false, length = 100, updatable = false)
     private String referenceNo;
 
-    @Column(nullable = false, precision = 19, scale = 4, updatable = false)
+    @Column(nullable = false, precision = 15, scale = 0, updatable = false)
     private BigDecimal amount;
 
     @Enumerated(EnumType.STRING)

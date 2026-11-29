@@ -83,7 +83,7 @@ class ExpenseServiceImplTest {
 
         ExpenseResponse actual = service.createExpense(" expense-41 ", CreateExpenseRequest.builder()
             .expectedCashSessionId(7L)
-            .amount(new BigDecimal("12.5"))
+            .amount(new BigDecimal("13"))
             .category(ExpenseCategory.FOOD_AND_DRINK)
             .description("  Team meal  ")
             .build());
@@ -92,11 +92,11 @@ class ExpenseServiceImplTest {
         ArgumentCaptor<Expense> expenseCaptor = ArgumentCaptor.forClass(Expense.class);
         verify(expenseRepository).saveAndFlush(expenseCaptor.capture());
         assertThat(expenseCaptor.getValue().getCashSession()).isSameAs(session);
-        assertThat(expenseCaptor.getValue().getAmount()).isEqualByComparingTo("12.5000");
+        assertThat(expenseCaptor.getValue().getAmount()).isEqualByComparingTo("13.0000");
         assertThat(expenseCaptor.getValue().getDescription()).isEqualTo("Team meal");
         assertThat(expenseCaptor.getValue().getCreateIdempotencyKey()).isEqualTo("expense-41");
         assertThat(expenseCaptor.getValue().getCreateRequestHash())
-            .isEqualTo("34b6f15b9c6a68c2cc35c29b02502a128a5e72975e82ba53d0b18b9b62d25352");
+            .isEqualTo("7a894fc8b88fd297dc8699b01aaa64a341979c07c463236fe3097ec6cecea4f2");
         verify(expenseRepository).lockCreateIdempotencyKey("expense-41");
         var order = inOrder(expenseRepository, cashSessionRepository, cashMovementService);
         order.verify(expenseRepository).lockCreateIdempotencyKey("expense-41");
@@ -113,7 +113,7 @@ class ExpenseServiceImplTest {
             assertThat(command.movementType()).isEqualTo(CashMovementType.EXPENSE);
             assertThat(command.sourceId()).isEqualTo(41L);
             assertThat(command.referenceNo()).isEqualTo("EXPENSE-41");
-            assertThat(command.amount()).isEqualByComparingTo("12.5000");
+            assertThat(command.amount()).isEqualByComparingTo("13.0000");
         });
     }
 
@@ -178,7 +178,7 @@ class ExpenseServiceImplTest {
         Expense existing = Expense.builder()
             .id(41L)
             .cashSession(openSession())
-            .amount(new BigDecimal("12.5000"))
+            .amount(new BigDecimal("13.0000"))
             .category(ExpenseCategory.FOOD_AND_DRINK)
             .description("Team meal")
             .createIdempotencyKey("expense-41")
@@ -186,7 +186,7 @@ class ExpenseServiceImplTest {
             .build();
         CreateExpenseRequest request = CreateExpenseRequest.builder()
             .expectedCashSessionId(7L)
-            .amount(new BigDecimal("12.5"))
+            .amount(new BigDecimal("13"))
             .category(ExpenseCategory.FOOD_AND_DRINK)
             .description(" Team meal ")
             .build();
@@ -206,11 +206,12 @@ class ExpenseServiceImplTest {
         when(expenseRepository.findByCreateIdempotencyKey("expense-41"))
             .thenReturn(Optional.of(existing));
         existing.getCashSession().setStatus(CashSessionStatus.CLOSED);
+        request.setAmount(new BigDecimal("13.0000"));
         service.createExpense("expense-41", request);
         assertThatThrownBy(() -> service.createExpense("expense-41",
             CreateExpenseRequest.builder()
                 .expectedCashSessionId(7L)
-                .amount(new BigDecimal("13.0000"))
+                .amount(new BigDecimal("14"))
                 .category(ExpenseCategory.FOOD_AND_DRINK)
                 .description("Team meal")
                 .build()))
@@ -228,12 +229,12 @@ class ExpenseServiceImplTest {
         Expense existing = Expense.builder()
             .id(41L)
             .cashSession(CashSession.builder().id(7L).status(CashSessionStatus.CLOSED).build())
-            .amount(new BigDecimal("12.5000"))
+            .amount(new BigDecimal("13.0000"))
             .category(ExpenseCategory.FOOD_AND_DRINK)
             .description("Team meal")
             .createIdempotencyKey("legacy-key")
             // Fixed fixture from the pre-FE-29, length-prefixed SHA-256 format.
-            .createRequestHash("34b6f15b9c6a68c2cc35c29b02502a128a5e72975e82ba53d0b18b9b62d25352")
+            .createRequestHash("7a894fc8b88fd297dc8699b01aaa64a341979c07c463236fe3097ec6cecea4f2")
             .build();
         ExpenseResponse expected = ExpenseResponse.builder().id(41L).cashSessionId(7L).build();
         when(expenseRepository.findByCreateIdempotencyKey("legacy-key"))
@@ -241,7 +242,7 @@ class ExpenseServiceImplTest {
         when(expenseMapper.toResponse(existing)).thenReturn(expected);
         CreateExpenseRequest request = CreateExpenseRequest.builder()
             .expectedCashSessionId(7L)
-            .amount(new BigDecimal("12.5"))
+            .amount(new BigDecimal("13"))
             .category(ExpenseCategory.FOOD_AND_DRINK)
             .description(" Team meal ")
             .build();
@@ -259,7 +260,7 @@ class ExpenseServiceImplTest {
         assertThatThrownBy(() -> service.createExpense("legacy-key", request))
             .isInstanceOf(ExpenseIdempotencyConflictException.class);
         request.setDescription("Team meal");
-        request.setAmount(new BigDecimal("13"));
+        request.setAmount(new BigDecimal("14"));
         assertThatThrownBy(() -> service.createExpense("legacy-key", request))
             .isInstanceOf(ExpenseIdempotencyConflictException.class);
 
@@ -318,7 +319,7 @@ class ExpenseServiceImplTest {
         Expense expense = Expense.builder()
             .id(41L)
             .cashSession(openSession())
-            .amount(new BigDecimal("12.5000"))
+            .amount(new BigDecimal("13.0000"))
             .category(ExpenseCategory.CHARITY)
             .build();
         ExpenseResponse expected = ExpenseResponse.builder().id(41L).voided(true).build();
@@ -341,7 +342,7 @@ class ExpenseServiceImplTest {
         assertThat(movementCaptor.getValue().movementType())
             .isEqualTo(CashMovementType.EXPENSE_REVERSAL);
         assertThat(movementCaptor.getValue().referenceNo()).isEqualTo("EXPENSE-41-VOID");
-        assertThat(movementCaptor.getValue().amount()).isEqualByComparingTo("12.5000");
+        assertThat(movementCaptor.getValue().amount()).isEqualByComparingTo("13.0000");
     }
 
     @Test

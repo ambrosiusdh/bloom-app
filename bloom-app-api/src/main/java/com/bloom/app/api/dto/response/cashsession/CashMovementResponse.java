@@ -17,10 +17,18 @@ import java.time.Instant;
 @AllArgsConstructor
 public class CashMovementResponse {
     private Long id;
+    private Long sessionId;
     private CashMovementType movementType;
     private CashMovementSourceType sourceType;
     private Long sourceId;
     private String referenceNo;
+    private CashMovementSourceStatus sourceStatus;
+    private String sourceUrl;
+    private Long paymentId;
+    private String paymentReference;
+    private Long receiptId;
+    private String receiptCode;
+    private Long originalMovementId;
     private BigDecimal amount;
     private CashMovementDirection direction;
     private Instant recordedAt;

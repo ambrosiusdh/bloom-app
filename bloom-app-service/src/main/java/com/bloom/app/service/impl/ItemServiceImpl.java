@@ -21,6 +21,7 @@ import com.bloom.app.service.ItemService;
 import com.bloom.app.service.StockMovementService;
 import com.bloom.app.service.mapper.ItemMapper;
 import com.bloom.app.service.specification.ItemSpecification;
+import com.bloom.app.service.util.CashMoneyUtil;
 import com.bloom.app.service.util.PdfGeneratorUtil;
 import com.bloom.app.domain.validation.InventoryQuantityValidator;
 import jakarta.transaction.Transactional;
@@ -55,6 +56,7 @@ public class ItemServiceImpl implements ItemService {
     @Transactional
     public ItemResponse createItem(CreateItemRequest request) {
         log.debug("ItemService createItem using request: {}", request);
+        BigDecimal price = CashMoneyUtil.requireNonNegative(request.getPrice(), "Item price");
         ItemCategory itemCategory = itemCategoryRepository.findByCode(request.getCategoryCode())
             .orElseThrow(() -> new ResourceNotFoundException(ErrorCode.ITEM_CATEGORY_NOT_FOUND.getMessage()));
 
@@ -74,6 +76,7 @@ public class ItemServiceImpl implements ItemService {
 
         Item item = itemMapper.createRequestToEntity(request);
         assertZeroInitialBalances(item);
+        item.setPrice(price);
         item.setCategory(itemCategory);
         item.setSku(sku);
         Item savedItem = saveItem(item);
@@ -89,6 +92,8 @@ public class ItemServiceImpl implements ItemService {
         log.debug("ItemService updateItem using request: {}", request);
         Item item = itemRepository.findItemBySku(sku)
             .orElseThrow(() -> new ResourceNotFoundException("Item not found"));
+        BigDecimal price = request.getPrice() == null ? item.getPrice()
+            : CashMoneyUtil.requireNonNegative(request.getPrice(), "Item price");
         if (request.getSku() != null && !request.getSku().equals(item.getSku())) {
             assertSkuAvailable(request.getSku());
         }
@@ -98,6 +103,7 @@ public class ItemServiceImpl implements ItemService {
             request.getFractionalQuantityAllowed()
         );
         itemMapper.updateRequestToEntity(request, item);
+        item.setPrice(price);
         InventoryQuantityValidator.validateStock(item.getStockStore(), item.isFractionalQuantityAllowed());
         InventoryQuantityValidator.validateStock(item.getStockWarehouse(), item.isFractionalQuantityAllowed());
         try {

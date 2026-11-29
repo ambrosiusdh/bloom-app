@@ -29,16 +29,16 @@ public class CashSession {
     @JoinColumn(name = "opened_by_id", nullable = false, updatable = false)
     private User openedBy;
 
-    @Column(name = "opening_cash", nullable = false, precision = 19, scale = 4, updatable = false)
+    @Column(name = "opening_cash", nullable = false, precision = 15, scale = 0, updatable = false)
     private BigDecimal openingCash;
 
-    @Column(name = "expected_closing_cash", nullable = false, precision = 19, scale = 4)
+    @Column(name = "expected_closing_cash", nullable = false, precision = 15, scale = 0)
     private BigDecimal expectedClosingCash;
 
-    @Column(name = "actual_closing_cash", precision = 19, scale = 4)
+    @Column(name = "actual_closing_cash", precision = 15, scale = 0)
     private BigDecimal actualClosingCash;
 
-    @Column(precision = 19, scale = 4)
+    @Column(precision = 15, scale = 0)
     private BigDecimal difference;
 
     @Enumerated(EnumType.STRING)

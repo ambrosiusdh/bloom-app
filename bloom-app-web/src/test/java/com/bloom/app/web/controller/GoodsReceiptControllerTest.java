@@ -61,7 +61,7 @@ class GoodsReceiptControllerTest {
                 .code("GR/VIII-2026/0041")
                 .supplierCode("SUP-1")
                 .supplierName("Supplier One")
-                .totalAmount(new BigDecimal("12.5000"))
+                .totalAmount(new BigDecimal("13"))
                 .status(GoodsReceiptStatus.POSTED)
                 .build());
 
@@ -84,7 +84,7 @@ class GoodsReceiptControllerTest {
                     """))
             .andExpect(status().isCreated())
             .andExpect(jsonPath("$.data.id").value(41))
-            .andExpect(jsonPath("$.data.totalAmount").value(12.5))
+            .andExpect(jsonPath("$.data.totalAmount").value(13))
             .andExpect(jsonPath("$.data.status").value("POSTED"));
 
         verify(goodsReceiptService).createGoodsReceipt(eq("receipt-41"), any());
@@ -120,9 +120,9 @@ class GoodsReceiptControllerTest {
         when(goodsReceiptService.createGoodsReceipt(eq("custom-payment"), any()))
             .thenReturn(GoodsReceiptResponse.builder()
                 .code("Custom/2026/001")
-                .totalAmount(new BigDecimal("12.5000"))
-                .paidAmount(new BigDecimal("4.1234"))
-                .outstandingAmount(new BigDecimal("8.3766"))
+                .totalAmount(new BigDecimal("13"))
+                .paidAmount(new BigDecimal("4.0000"))
+                .outstandingAmount(new BigDecimal("9"))
                 .paymentStatus(SupplierPaymentStatus.PARTIALLY_PAID)
                 .initialPayment(SupplierPaymentResponse.builder().id(83L)
                     .paymentReference("SUPPLIER-PAYMENT-83").reference("BANK-REFERENCE").build())
@@ -131,14 +131,14 @@ class GoodsReceiptControllerTest {
                 .contentType(MediaType.APPLICATION_JSON).content(customPaymentBody()))
             .andExpect(status().isCreated())
             .andExpect(jsonPath("$.data.code").value("Custom/2026/001"))
-            .andExpect(jsonPath("$.data.totalAmount").value(12.5))
-            .andExpect(jsonPath("$.data.paidAmount").value(4.1234))
-            .andExpect(jsonPath("$.data.outstandingAmount").value(8.3766))
+            .andExpect(jsonPath("$.data.totalAmount").value(13))
+            .andExpect(jsonPath("$.data.paidAmount").value(4))
+            .andExpect(jsonPath("$.data.outstandingAmount").value(9))
             .andExpect(jsonPath("$.data.initialPayment.paymentReference").value("SUPPLIER-PAYMENT-83"));
         var captor = ArgumentCaptor.forClass(CreateGoodsReceiptRequest.class);
         verify(goodsReceiptService).createGoodsReceipt(eq("custom-payment"), captor.capture());
         assertThat(captor.getValue().getCode()).isEqualTo("Custom/2026/001");
-        assertThat(captor.getValue().getInitialPayment().getAmount()).isEqualByComparingTo("4.1234");
+        assertThat(captor.getValue().getInitialPayment().getAmount()).isEqualByComparingTo("4.0000");
     }
 
     @Test
@@ -146,7 +146,7 @@ class GoodsReceiptControllerTest {
         for (String invalidAmount : List.of("0", "-1", "0.00001", "1000000000000000")) {
             mockMvc.perform(post("/api/goods-receipts").header("Idempotency-Key", "invalid-initial")
                     .contentType(MediaType.APPLICATION_JSON)
-                    .content(customPaymentBody().replace("4.1234", invalidAmount)))
+                    .content(customPaymentBody().replace("4.0000", invalidAmount)))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.errorType").value("ValidationFailed"));
         }
@@ -191,7 +191,7 @@ class GoodsReceiptControllerTest {
               "receivedDate":"2026-08-25T10:00:00Z",
               "supplierCode":"SUP-1",
               "initialPayment":{
-                "amount":4.1234,
+                "amount":4.0000,
                 "paymentMethod":"BANK_TRANSFER",
                 "paidAt":"2026-08-25T10:00:00Z",
                 "reference":"BANK-REFERENCE"

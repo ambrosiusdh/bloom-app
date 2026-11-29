@@ -84,7 +84,13 @@ public class CashSessionController {
     }
 
     @GetMapping("/{sessionId}/movements")
-    @Operation(summary = "Get a paginated cash movement ledger")
+    @Operation(
+        summary = "Get a cash session's movement history",
+        description = "Returns recorded drawer movements in one-based pages, ordered by "
+            + "recordedAt DESC, id DESC. Source status and a GET URL indicate whether the "
+            + "source can be opened. Reversals include the original movement ID when found "
+            + "in the same session. For full-session totals, use the expected-cash endpoint."
+    )
     public ResponseEntity<ApiResponse<Page<CashMovementResponse>>> getSessionMovements(
             @PathVariable @Positive Long sessionId,
             Pageable pageable) {
@@ -93,7 +99,7 @@ public class CashSessionController {
     }
 
     @GetMapping("/{sessionId}/expected-cash")
-    @Operation(summary = "Recalculate expected drawer cash from the ledger")
+    @Operation(summary = "Read cash-session reconciliation totals from the ledger")
     public ResponseEntity<ApiResponse<CashReconciliationResponse>> calculateExpectedCash(
             @PathVariable @Positive Long sessionId) {
         return ResponseHelper.ok(cashSessionService.calculateExpectedCash(sessionId));

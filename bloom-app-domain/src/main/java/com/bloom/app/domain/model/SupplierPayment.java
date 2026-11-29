@@ -49,7 +49,7 @@ public class SupplierPayment {
     @JoinColumn(name = "cash_session_id", updatable = false)
     private CashSession cashSession;
 
-    @Column(nullable = false, precision = 19, scale = 4, updatable = false)
+    @Column(nullable = false, precision = 15, scale = 0, updatable = false)
     private BigDecimal amount;
 
     @Enumerated(EnumType.STRING)

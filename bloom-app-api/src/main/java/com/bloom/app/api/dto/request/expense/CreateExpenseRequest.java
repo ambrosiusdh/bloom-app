@@ -1,8 +1,9 @@
 package com.bloom.app.api.dto.request.expense;
 
+import com.bloom.app.api.validation.WholeRupiah;
+import io.swagger.v3.oas.annotations.media.Schema;
 import com.bloom.app.domain.enums.ExpenseCategory;
 import jakarta.validation.constraints.DecimalMin;
-import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
@@ -23,9 +24,10 @@ public class CreateExpenseRequest {
     private Long expectedCashSessionId;
 
     @NotNull(message = "Expense amount is required")
-    @DecimalMin(value = "0.0001", message = "Expense amount must be positive")
-    @Digits(integer = 15, fraction = 4,
-        message = "Expense amount must have at most 15 integer and 4 decimal digits")
+    @DecimalMin(value = "0", inclusive = false, message = "Expense amount must be positive")
+    @WholeRupiah
+    @Schema(description = "Whole rupiah, up to 15 digits", maximum = "999999999999999",
+        multipleOf = 1, example = "12500")
     private BigDecimal amount;
 
     @NotNull(message = "Expense category is required")

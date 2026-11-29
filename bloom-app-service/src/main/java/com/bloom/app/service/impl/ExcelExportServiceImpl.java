@@ -215,7 +215,7 @@ public class ExcelExportServiceImpl implements ExcelExportService {
         CellStyle style = workbook.createCellStyle();
         style.cloneStyleFrom(baseStyle);
         DataFormat format = workbook.createDataFormat();
-        style.setDataFormat(format.getFormat("#,##0.00"));
+        style.setDataFormat(format.getFormat("#,##0"));
         return style;
     }
 

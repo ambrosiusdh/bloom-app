@@ -68,7 +68,7 @@ class ItemServiceImplTest {
     @Test
     void duplicateCreationIsRejectedBeforeMappingSavingOrOpeningStock() {
         CreateItemRequest request = CreateItemRequest.builder()
-            .categoryCode("KAIN").sku("TAKEN")
+            .categoryCode("KAIN").sku("TAKEN").price(BigDecimal.TEN)
             .stockStore(BigDecimal.TEN).stockWarehouse(BigDecimal.TEN).build();
         when(itemCategoryRepository.findByCode("KAIN")).thenReturn(Optional.of(category(true)));
         when(itemRepository.existsBySku("TAKEN")).thenReturn(true);
@@ -90,7 +90,7 @@ class ItemServiceImplTest {
         when(itemRepository.existsBySku("KAIN-00001")).thenReturn(true);
 
         assertThatThrownBy(() -> service.createItem(CreateItemRequest.builder()
-                .categoryCode("KAIN").build()))
+                .categoryCode("KAIN").price(BigDecimal.TEN).build()))
             .isInstanceOf(ItemSkuAlreadyExistsException.class)
             .hasMessage("Item SKU already exists: KAIN-00001");
 
@@ -146,7 +146,7 @@ class ItemServiceImplTest {
     void unrelatedCreateIntegrityFailureIsNotReportedAsDuplicateSkuOrGivenOpeningStock() {
         Item item = item(null, true, true);
         CreateItemRequest request = CreateItemRequest.builder()
-            .categoryCode("KAIN").sku("ITEM-1").stockStore(BigDecimal.TEN).build();
+            .categoryCode("KAIN").sku("ITEM-1").price(BigDecimal.TEN).stockStore(BigDecimal.TEN).build();
         when(itemCategoryRepository.findByCode("KAIN")).thenReturn(Optional.of(category(true)));
         when(itemMapper.createRequestToEntity(request)).thenReturn(item);
         DataIntegrityViolationException failure = new DataIntegrityViolationException("not-null failure");

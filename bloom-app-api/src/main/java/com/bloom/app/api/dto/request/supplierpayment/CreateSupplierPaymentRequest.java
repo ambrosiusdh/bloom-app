@@ -1,8 +1,9 @@
 package com.bloom.app.api.dto.request.supplierpayment;
 
+import com.bloom.app.api.validation.WholeRupiah;
+import io.swagger.v3.oas.annotations.media.Schema;
 import com.bloom.app.domain.enums.SupplierPaymentMethod;
 import jakarta.validation.constraints.DecimalMin;
-import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.PastOrPresent;
 import jakarta.validation.constraints.Size;
@@ -20,8 +21,10 @@ import java.time.Instant;
 @AllArgsConstructor
 public class CreateSupplierPaymentRequest {
     @NotNull(message = "Payment amount is required")
-    @DecimalMin(value = "0.0000", inclusive = false, message = "Payment amount must be positive")
-    @Digits(integer = 15, fraction = 4, message = "Payment amount must fit NUMERIC(19,4)")
+    @DecimalMin(value = "0", inclusive = false, message = "Payment amount must be positive")
+    @WholeRupiah
+    @Schema(description = "Whole rupiah, up to 15 digits", maximum = "999999999999999",
+        multipleOf = 1, example = "12500")
     private BigDecimal amount;
 
     @NotNull(message = "Payment method is required")

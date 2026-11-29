@@ -7,9 +7,12 @@ import com.bloom.app.domain.model.UnitOfMeasure;
 import com.bloom.app.service.ItemService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.web.PageableHandlerMethodArgumentResolver;
+import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
@@ -19,8 +22,11 @@ import java.util.List;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -38,6 +44,32 @@ class ItemControllerTest {
             .setControllerAdvice(new GlobalExceptionHandler())
             .setCustomArgumentResolvers(new PageableHandlerMethodArgumentResolver())
             .build();
+    }
+
+    @Test
+    void acceptsMaximumWholeRupiahPriceWithTrailingZerosAndFractionalStock() throws Exception {
+        when(itemService.createItem(any())).thenReturn(completeItemResponse());
+
+        mockMvc.perform(post("/api/items").contentType(MediaType.APPLICATION_JSON).content("""
+            {"name":"Cable","categoryCode":"CAT","baseUnitOfMeasure":"METER",
+             "fractionalQuantityAllowed":true,"stockStore":0.5000,"price":999999999999999.00}
+            """))
+            .andExpect(status().isOk());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"12500.01", "1000000000000000"})
+    void rejectsFractionalOrOutOfRangeCatalogPrices(String price) throws Exception {
+        mockMvc.perform(post("/api/items").contentType(MediaType.APPLICATION_JSON).content("""
+            {"name":"Cable","categoryCode":"CAT","baseUnitOfMeasure":"METER","price":%s}
+            """.formatted(price)))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.message[0].field").value("price"));
+        mockMvc.perform(put("/api/items/ITEM-1").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"price\":" + price + "}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.message[0].field").value("price"));
+        verifyNoInteractions(itemService);
     }
 
     @Test

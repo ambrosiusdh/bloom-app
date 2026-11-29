@@ -67,18 +67,18 @@ class OperationalDashboardPostgreSqlIntegrationTest {
     }
 
     @Test
-    void salesAggregateUsesExactHalfOpenBoundariesAndPreservesDecimalPrecision() {
+    void salesAggregateUsesExactHalfOpenBoundariesAndReturnsExactRupiah() {
         long sessionId = openSession();
         Instant start = Instant.parse("2040-01-01T17:00:00Z");
         Instant end = Instant.parse("2040-01-02T17:00:00Z");
-        insertSale(sessionId, start.minusNanos(1_000), "1.1111");
-        insertSale(sessionId, start, "2.2222");
-        insertSale(sessionId, end.minusNanos(1_000), "3.3333");
-        insertSale(sessionId, end, "4.4444");
+        insertSale(sessionId, start.minusNanos(1_000), "1");
+        insertSale(sessionId, start, "2");
+        insertSale(sessionId, end.minusNanos(1_000), "3");
+        insertSale(sessionId, end, "4");
 
         var totals = saleRepository.summarizeOperationalSales(start, end);
 
-        assertThat(totals.getSalesAmount()).isEqualByComparingTo("5.5555");
+        assertThat(totals.getSalesAmount()).isEqualByComparingTo("5");
         assertThat(totals.getTransactionCount()).isEqualTo(2);
     }
 
@@ -86,9 +86,9 @@ class OperationalDashboardPostgreSqlIntegrationTest {
     void sevenDaySalesQueryReturnsZeroDaysAndTotalsAcrossDstOffsetChange() {
         long sessionId = openSession();
         insertSale(sessionId, Instant.parse("2026-03-08T04:59:59.999999Z"), "9.0000");
-        insertSale(sessionId, Instant.parse("2026-03-08T05:00:00Z"), "1.1111");
-        insertSale(sessionId, Instant.parse("2026-03-09T03:59:59.999999Z"), "2.2222");
-        insertSale(sessionId, Instant.parse("2026-03-09T04:00:00Z"), "4.4444");
+        insertSale(sessionId, Instant.parse("2026-03-08T05:00:00Z"), "1");
+        insertSale(sessionId, Instant.parse("2026-03-09T03:59:59.999999Z"), "2");
+        insertSale(sessionId, Instant.parse("2026-03-09T04:00:00Z"), "4");
 
         var rows = saleRepository.summarizeOperationalSalesLast7Days(
             LocalDate.parse("2026-03-03"),
@@ -104,10 +104,10 @@ class OperationalDashboardPostgreSqlIntegrationTest {
         assertThat(rows.get(0).getTransactionCount()).isZero();
         assertThat(rows.get(4).getSalesAmount()).isEqualByComparingTo("9.0000");
         assertThat(rows.get(4).getTransactionCount()).isEqualTo(1);
-        assertThat(rows.get(5).getSalesAmount()).isEqualByComparingTo("3.3333");
+        assertThat(rows.get(5).getSalesAmount()).isEqualByComparingTo("3");
         assertThat(rows.get(5).getTransactionCount()).isEqualTo(2);
-        assertThat(rows.get(6).getSalesAmount()).isEqualByComparingTo("4.4444");
-        assertThat(rows.get(0).getPeriodSalesAmount()).isEqualByComparingTo("16.7777");
+        assertThat(rows.get(6).getSalesAmount()).isEqualByComparingTo("4");
+        assertThat(rows.get(0).getPeriodSalesAmount()).isEqualByComparingTo("16");
         assertThat(rows.get(0).getPeriodTransactionCount()).isEqualTo(4);
     }
 
@@ -154,13 +154,13 @@ class OperationalDashboardPostgreSqlIntegrationTest {
     @Test
     void activeExpenseAggregateExcludesVoidsAndIncludesOwnerWithdrawals() {
         long sessionId = openSession();
-        insertExpense(sessionId, "OWNER_WITHDRAWAL", "12.3456", false);
-        insertExpense(sessionId, "FOOD_AND_DRINK", "0.0001", false);
-        insertExpense(sessionId, "STORE_OPERATIONAL", "99.9999", true);
+        insertExpense(sessionId, "OWNER_WITHDRAWAL", "12", false);
+        insertExpense(sessionId, "FOOD_AND_DRINK", "1", false);
+        insertExpense(sessionId, "STORE_OPERATIONAL", "100", true);
 
         var totals = expenseRepository.summarizeActiveDrawerExpenses(sessionId);
 
-        assertThat(totals.getActiveExpenseAmount()).isEqualByComparingTo("12.3457");
+        assertThat(totals.getActiveExpenseAmount()).isEqualByComparingTo("13");
         assertThat(totals.getActiveExpenseCount()).isEqualTo(2);
     }
 
@@ -173,15 +173,15 @@ class OperationalDashboardPostgreSqlIntegrationTest {
         long secondSupplier = insertReceipt(supplierTwo, "80.0000", "POSTED");
         insertReceipt(supplierTwo, "90.0000", "CANCELLED");
 
-        insertPayment(first, supplierOne, "10.1111", false);
-        insertPayment(first, supplierOne, "20.2222", false);
+        insertPayment(first, supplierOne, "10", false);
+        insertPayment(first, supplierOne, "20", false);
         insertPayment(first, supplierOne, "5.0000", true);
         insertPayment(fullyPaid, supplierOne, "50.0000", false);
-        insertPayment(secondSupplier, supplierTwo, "0.0001", false);
+        insertPayment(secondSupplier, supplierTwo, "1", false);
 
         var totals = goodsReceiptRepository.summarizeOperationalPayables();
 
-        assertThat(totals.getOutstandingAmount()).isEqualByComparingTo("149.6666");
+        assertThat(totals.getOutstandingAmount()).isEqualByComparingTo("149");
         assertThat(totals.getOpenReceiptCount()).isEqualTo(2);
     }
 

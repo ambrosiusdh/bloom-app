@@ -11,6 +11,7 @@ import com.bloom.app.domain.exception.CashSessionConflictException;
 import com.bloom.app.domain.exception.ResourceNotFoundException;
 import com.bloom.app.domain.exception.SupplierPaymentConflictException;
 import com.bloom.app.domain.exception.SupplierPaymentIdempotencyConflictException;
+import com.bloom.app.domain.exception.SupplierPaymentOverpaymentException;
 import com.bloom.app.domain.model.CashSession;
 import com.bloom.app.domain.model.GoodsReceipt;
 import com.bloom.app.domain.model.SupplierPayment;
@@ -21,9 +22,9 @@ import com.bloom.app.service.CashMovementService;
 import com.bloom.app.service.SupplierPaymentService;
 import com.bloom.app.service.command.RecordCashMovementCommand;
 import com.bloom.app.service.mapper.SupplierPaymentMapper;
-import com.bloom.app.service.util.CashMoneyUtil;
 import com.bloom.app.service.util.CurrentActorProvider;
 import com.bloom.app.service.util.SupplierDebtCalculator;
+import com.bloom.app.service.util.SupplierPaymentAmountValidator;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -176,9 +177,7 @@ public class SupplierPaymentServiceImpl implements SupplierPaymentService {
         BigDecimal alreadyPaid = supplierDebtCalculator.validPaidAmount(receipt.getId());
         BigDecimal outstanding = receipt.getTotalAmount().subtract(alreadyPaid);
         if (prepared.amount().compareTo(outstanding) > 0) {
-            throw new SupplierPaymentConflictException(
-                "Supplier payment exceeds receipt outstanding amount of "
-                    + supplierDebtCalculator.money(outstanding).toPlainString());
+            throw new SupplierPaymentOverpaymentException(supplierDebtCalculator.money(outstanding));
         }
 
         SupplierPayment saved = supplierPaymentRepository.saveAndFlush(SupplierPayment.builder()
@@ -213,8 +212,7 @@ public class SupplierPaymentServiceImpl implements SupplierPaymentService {
         if (request == null) {
             throw new IllegalArgumentException("Create supplier payment request is required");
         }
-        BigDecimal amount = CashMoneyUtil.requirePositive(
-            request.getAmount(), "Supplier payment amount");
+        BigDecimal amount = SupplierPaymentAmountValidator.requirePositive(request.getAmount());
         if (request.getPaymentMethod() == null) {
             throw new IllegalArgumentException("Payment method is required");
         }

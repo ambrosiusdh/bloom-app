@@ -37,6 +37,7 @@ import com.bloom.app.domain.enums.DocumentType;
 import com.bloom.app.service.StockAdjustmentService;
 import com.bloom.app.service.SupplierPaymentService;
 import com.bloom.app.service.SupplierService;
+import com.bloom.app.web.controller.GoodsReceiptController;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -47,19 +48,24 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
+import org.springframework.data.web.PageableHandlerMethodArgumentResolver;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.annotation.Transactional;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.hibernate.SessionFactory;
 
 import jakarta.persistence.EntityManagerFactory;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -67,6 +73,10 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.hamcrest.Matchers.contains;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
 class GoodsReceiptPostgreSqlIntegrationTest {
@@ -144,34 +154,28 @@ class GoodsReceiptPostgreSqlIntegrationTest {
         Supplier supplier = supplier(true);
         Item item = fractionalItem("RECEIPT-CALC", "0.0000", "0.0000");
         CreateGoodsReceiptRequest request = request(supplier.getCode(), List.of(
-            line(item.getSku(), "1.2345", "2.3456", StockLocation.STORE),
-            line(item.getSku(), "2.0000", "1.1111", StockLocation.WAREHOUSE)
+            line(item.getSku(), "0.5000", "10005.00", StockLocation.STORE),
+            line(item.getSku(), "0.5000", "10005", StockLocation.WAREHOUSE)
         ));
         String key = "goods-receipt-" + UUID.randomUUID();
         long receiptCountBefore = goodsReceiptRepository.count();
 
         GoodsReceiptResponse created = goodsReceiptService.createGoodsReceipt(key, request);
-        BigDecimal firstLineTotal = new BigDecimal("1.2345")
-            .multiply(new BigDecimal("2.3456"))
-            .setScale(4, RoundingMode.HALF_UP);
-        BigDecimal secondLineTotal = new BigDecimal("2.0000")
-            .multiply(new BigDecimal("1.1111"))
-            .setScale(4, RoundingMode.HALF_UP);
-        BigDecimal expectedTotal = firstLineTotal.add(secondLineTotal)
-            .setScale(4, RoundingMode.HALF_UP);
+        BigDecimal roundedLineTotal = new BigDecimal("5003");
+        BigDecimal expectedTotal = new BigDecimal("10006");
 
         assertThat(created.getStatus()).isEqualTo(GoodsReceiptStatus.POSTED);
         assertThat(created.getSupplierId()).isEqualTo(supplier.getId());
         assertThat(created.getSupplierCode()).isEqualTo(supplier.getCode());
         assertThat(created.getSupplierName()).isEqualTo(supplier.getName());
-        assertThat(created.getTotalAmount()).isEqualByComparingTo(expectedTotal);
+        assertThat(created.getTotalAmount()).isEqualTo(expectedTotal);
         assertThat(created.getPaidAmount()).isEqualByComparingTo("0.0000");
         assertThat(created.getOutstandingAmount()).isEqualByComparingTo(expectedTotal);
         assertThat(created.getPaymentStatus()).isEqualTo(SupplierPaymentStatus.UNPAID);
         assertThat(created.getItems()).extracting(line -> line.getPurchasePrice())
-            .containsExactly(new BigDecimal("2.3456"), new BigDecimal("1.1111"));
+            .containsOnly(new BigDecimal("10005"));
         assertThat(created.getItems()).extracting(line -> line.getLineTotal())
-            .containsExactly(firstLineTotal, secondLineTotal);
+            .containsExactly(roundedLineTotal, roundedLineTotal);
         assertThat(created.getItems()).extracting(line -> line.getBaseUnitOfMeasure())
             .containsOnly(UnitOfMeasure.METER);
         assertThat(created.getItems()).extracting(line -> line.getStockLocation())
@@ -184,8 +188,8 @@ class GoodsReceiptPostgreSqlIntegrationTest {
         assertThat(stockMovementRepository.findBySourceTypeAndSourceId(
             MovementSourceType.GOODS_RECEIPT, saved.getId())).hasSize(2);
         assertThat(itemRepository.findById(item.getId()).orElseThrow()).satisfies(postedItem -> {
-            assertThat(postedItem.getStockStore()).isEqualByComparingTo("1.2345");
-            assertThat(postedItem.getStockWarehouse()).isEqualByComparingTo("2.0000");
+            assertThat(postedItem.getStockStore()).isEqualTo(new BigDecimal("0.5000"));
+            assertThat(postedItem.getStockWarehouse()).isEqualTo(new BigDecimal("0.5000"));
         });
 
         String originalSupplierName = supplier.getName();
@@ -199,10 +203,26 @@ class GoodsReceiptPostgreSqlIntegrationTest {
             MovementSourceType.GOODS_RECEIPT, saved.getId())).hasSize(2);
 
         CreateGoodsReceiptRequest changed = request(supplier.getCode(), List.of(
-            line(item.getSku(), "1.2345", "9.9999", StockLocation.STORE)
+            line(item.getSku(), "0.5000", "10006", StockLocation.STORE),
+            line(item.getSku(), "0.5000", "10005", StockLocation.WAREHOUSE)
         ));
         assertThatThrownBy(() -> goodsReceiptService.createGoodsReceipt(key, changed))
             .isInstanceOf(GoodsReceiptIdempotencyConflictException.class);
+    }
+
+    @Test
+    void rejectsAReceiptLineThatRoundsToZeroBeforePostingStock() {
+        authenticate();
+        Supplier supplier = supplier(true);
+        Item item = fractionalItem("RECEIPT-ZERO-LINE", "0.0000", "0.0000");
+        String key = "goods-receipt-" + UUID.randomUUID();
+        var request = request(supplier.getCode(), List.of(
+            line(item.getSku(), "0.2500", "1", StockLocation.STORE)));
+
+        assertThatThrownBy(() -> goodsReceiptService.createGoodsReceipt(key, request))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessage("Goods receipt line total after rounding must be positive");
+        assertThat(itemRepository.findById(item.getId()).orElseThrow().getStockStore()).isZero();
     }
 
     @Test
@@ -214,7 +234,7 @@ class GoodsReceiptPostgreSqlIntegrationTest {
             "goods-receipt-" + UUID.randomUUID(),
             request(supplier.getCode(), List.of(
                 line(item.getSku(), "1.2501", "4.0000", StockLocation.STORE),
-                line(item.getSku(), "0.0002", "4.0000", StockLocation.STORE),
+                line(item.getSku(), "0.0002", "5000", StockLocation.STORE),
                 line(item.getSku(), "0.7894", "8.0000", StockLocation.WAREHOUSE))));
 
         assertThat(created.isCanCancel()).isTrue();
@@ -323,7 +343,7 @@ class GoodsReceiptPostgreSqlIntegrationTest {
             FilterGoodsReceiptRequest.builder().exactCode(code).supplierCode(supplier.getCode()).build(),
             PageRequest.of(0, 10)).getContent()).extracting(GoodsReceiptResponse::getCode).containsExactly(code);
         assertThat(supplierService.getOutstandingBalance(supplier.getCode()).getOutstandingAmount())
-            .isEqualByComparingTo("2.4690");
+            .isEqualByComparingTo("2");
         assertThat(supplierPaymentService.getReceiptPaymentHistory(code, PageRequest.of(0, 10))).isEmpty();
         assertThat(stockMovementQueryService.filterMovements(
             FilterStockMovementRequest.builder().reference(code).build(), PageRequest.of(0, 10)).getContent())
@@ -732,6 +752,84 @@ class GoodsReceiptPostgreSqlIntegrationTest {
             PageRequest.of(0, 10));
         assertThat(missing.getTotalElements()).isZero();
         assertThat(missing.getContent()).isEmpty();
+    }
+
+    @Test
+    @Transactional
+    void payablesSortByCreationTimeBeforePaginatingFilteredAndUnfilteredReceipts() throws Exception {
+        authenticate();
+        List<String> existingCodes = jdbcTemplate.queryForList(
+            "SELECT code FROM goods_receipts ORDER BY created_at DESC, id DESC", String.class);
+        Supplier selected = supplier(true);
+        Supplier other = supplier(true);
+        Item item = fractionalItem("RECEIPT-PAYABLE-ORDER", "0", "0");
+        LocalDateTime fixtureTime = LocalDateTime.parse("2099-11-29T09:49:00");
+        Instant receivedDate = Instant.parse("2026-09-24T14:31:00Z");
+
+        List<String> filteredCodes = new ArrayList<>();
+        for (int day = 10; day >= 3; day--) {
+            filteredCodes.add(createPayableOrderingFixture(selected, item,
+                receivedDate, fixtureTime.plusDays(day)));
+        }
+        filteredCodes.addFirst(createPayableOrderingFixture(selected, item,
+            receivedDate.minusSeconds(86_400), fixtureTime.plusDays(11)));
+        String tiedLowerId = createPayableOrderingFixture(selected, item,
+            receivedDate, fixtureTime.plusDays(2));
+        String tiedHigherId = createPayableOrderingFixture(selected, item,
+            receivedDate, fixtureTime.plusDays(2));
+        filteredCodes.add(tiedHigherId);
+        filteredCodes.add(tiedLowerId);
+
+        List<String> unfilteredCodes = new ArrayList<>(filteredCodes);
+        unfilteredCodes.add(createPayableOrderingFixture(other, item, receivedDate, fixtureTime));
+        unfilteredCodes.addAll(existingCodes);
+
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(new GoodsReceiptController(goodsReceiptService))
+            .setCustomArgumentResolvers(new PageableHandlerMethodArgumentResolver())
+            .build();
+        for (int page = 1; page <= 2; page++) {
+            assertPayableOrder(mvc, page, null, null, unfilteredCodes);
+            assertPayableOrder(mvc, page, selected.getCode(), null, filteredCodes);
+            assertPayableOrder(mvc, page, null, "createdAt,id,desc", unfilteredCodes);
+            assertPayableOrder(mvc, page, selected.getCode(), "createdAt,id,desc", filteredCodes);
+        }
+    }
+
+    private String createPayableOrderingFixture(
+            Supplier supplier, Item item, Instant receivedDate, LocalDateTime createdAt) {
+        String code = "PAYABLE-ORDER-" + UUID.randomUUID();
+        var request = request(supplier.getCode(), List.of(
+            line(item.getSku(), "1", "10", StockLocation.STORE)));
+        request.setCode(code);
+        request.setReceivedDate(receivedDate);
+        GoodsReceiptResponse receipt = goodsReceiptService.createGoodsReceipt(code, request);
+        jdbcTemplate.update("UPDATE goods_receipts SET created_at = ? WHERE id = ?",
+            createdAt, receipt.getId());
+        return code;
+    }
+
+    private void assertPayableOrder(MockMvc mvc, int page, String supplierCode, String sort,
+            List<String> expectedCodes) throws Exception {
+        int pageSize = 10;
+        var request = get("/api/goods-receipts")
+            .param("page", String.valueOf(page))
+            .param("size", String.valueOf(pageSize));
+        if (supplierCode != null) {
+            request.param("supplierCode", supplierCode)
+                .param("receivedDateFrom", "2026-09-23")
+                .param("receivedDateTo", "2026-09-24");
+        }
+        if (sort != null) {
+            request.param("sort", sort);
+        }
+        int start = (page - 1) * pageSize;
+        int end = Math.min(start + pageSize, expectedCodes.size());
+        mvc.perform(request)
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.number").value(page - 1))
+            .andExpect(jsonPath("$.data.totalElements").value(expectedCodes.size()))
+            .andExpect(jsonPath("$.data.content[*].code",
+                contains(expectedCodes.subList(start, end).toArray(String[]::new))));
     }
 
     private Supplier supplier(boolean active) {

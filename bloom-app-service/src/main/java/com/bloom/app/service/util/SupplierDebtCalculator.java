@@ -60,6 +60,6 @@ public class SupplierDebtCalculator {
     }
 
     public BigDecimal money(BigDecimal value) {
-        return CashMoneyUtil.reconciliationBoundary(value == null ? BigDecimal.ZERO : value);
+        return value == null ? BigDecimal.ZERO : CashMoneyUtil.exactRupiah(value);
     }
 }

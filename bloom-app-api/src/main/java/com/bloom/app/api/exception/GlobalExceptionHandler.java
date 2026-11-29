@@ -1,5 +1,6 @@
 package com.bloom.app.api.exception;
 
+import com.fasterxml.jackson.databind.JsonMappingException;
 import com.bloom.app.domain.exception.BaseUnitOfMeasureImmutableException;
 import com.bloom.app.domain.exception.BusinessException;
 import com.bloom.app.domain.exception.CashMovementIdempotencyConflictException;
@@ -17,6 +18,8 @@ import com.bloom.app.domain.exception.StockConcurrencyException;
 import com.bloom.app.domain.exception.StockTransferValidationException;
 import com.bloom.app.domain.exception.SupplierPaymentConflictException;
 import com.bloom.app.domain.exception.SupplierPaymentIdempotencyConflictException;
+import com.bloom.app.domain.exception.SupplierPaymentAmountValidationException;
+import com.bloom.app.domain.exception.SupplierPaymentOverpaymentException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.ConstraintViolationException;
 import lombok.extern.slf4j.Slf4j;
@@ -37,6 +40,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 @RestControllerAdvice
 @Slf4j
@@ -53,7 +57,7 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
-    public ResponseEntity<?> handleValidationErrors(HttpServletRequest ignoredRequest, MethodArgumentNotValidException ex) {
+    public ResponseEntity<?> handleValidationErrors(HttpServletRequest request, MethodArgumentNotValidException ex) {
         List<Map<String, String>> errors = new ArrayList<>();
         for (FieldError fieldError : ex.getBindingResult().getFieldErrors()) {
             Map<String, String> error = new HashMap<>();
@@ -66,18 +70,79 @@ public class GlobalExceptionHandler {
         body.put("success", false);
         body.put("errorType", "ValidationFailed");
         body.put("message", errors);
+        String amountField = supplierPaymentAmountField(request);
+        if (amountField != null && errors.stream().anyMatch(error -> amountField.equals(error.get("field")))) {
+            body.put("field", amountField);
+            body.put("validationCode", "supplier_payment_amount_invalid");
+        }
 
         return ResponseEntity.badRequest().body(body);
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
-    public ResponseEntity<?> handleUnreadableRequest(HttpMessageNotReadableException ex) {
+    public ResponseEntity<?> handleUnreadableRequest(HttpServletRequest request, HttpMessageNotReadableException ex) {
         Map<String, Object> body = new HashMap<>();
         body.put("success", false);
         body.put("message", "Malformed request body or unsupported value");
         body.put("code", HttpStatus.BAD_REQUEST.value());
         body.put("errorType", ex.getClass().getSimpleName());
+        String amountField = supplierPaymentAmountField(request);
+        Throwable cause = ex;
+        while (amountField != null && cause != null) {
+            if (cause instanceof JsonMappingException mapping) {
+                String path = mapping.getPath().stream().map(JsonMappingException.Reference::getFieldName)
+                    .filter(java.util.Objects::nonNull).collect(Collectors.joining("."));
+                if (amountField.equals(path)) {
+                    body.put("field", amountField);
+                    body.put("validationCode", "supplier_payment_amount_invalid");
+                    body.put("message", "Payment amount must be a valid decimal number");
+                    break;
+                }
+            }
+            cause = cause.getCause();
+        }
         return ResponseEntity.badRequest().body(body);
+    }
+
+    @ExceptionHandler(SupplierPaymentAmountValidationException.class)
+    public ResponseEntity<?> handleSupplierPaymentAmount(
+            HttpServletRequest request, SupplierPaymentAmountValidationException ex) {
+        Map<String, Object> body = new HashMap<>();
+        body.put("success", false);
+        body.put("code", HttpStatus.BAD_REQUEST.value());
+        body.put("errorType", "IllegalArgumentException");
+        body.put("message", ex.getMessage());
+        body.put("field", supplierPaymentAmountField(request));
+        body.put("validationCode", "supplier_payment_amount_invalid");
+        return ResponseEntity.badRequest().body(body);
+    }
+
+    @ExceptionHandler(SupplierPaymentOverpaymentException.class)
+    public ResponseEntity<?> handleSupplierPaymentOverpayment(
+            HttpServletRequest request, SupplierPaymentOverpaymentException ex) {
+        Map<String, Object> body = new HashMap<>();
+        body.put("success", false);
+        body.put("code", HttpStatus.CONFLICT.value());
+        body.put("errorType", "SupplierPaymentConflictException");
+        body.put("message", ex.getMessage());
+        body.put("field", supplierPaymentAmountField(request));
+        body.put("validationCode", "supplier_payment_amount_exceeds_outstanding");
+        body.put("maximumAmount", ex.getMaximumAmount());
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
+    }
+
+    private String supplierPaymentAmountField(HttpServletRequest request) {
+        if (!"POST".equals(request.getMethod())) {
+            return null;
+        }
+        String path = request.getRequestURI().substring(request.getContextPath().length());
+        if ("/api/goods-receipts".equals(path)) {
+            return "initialPayment.amount";
+        }
+        if (path.startsWith("/api/goods-receipts/") && path.endsWith("/payments")) {
+            return "amount";
+        }
+        return null;
     }
 
     @ExceptionHandler(MissingRequestHeaderException.class)

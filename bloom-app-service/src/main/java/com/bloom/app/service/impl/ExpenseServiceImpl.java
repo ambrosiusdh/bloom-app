@@ -33,6 +33,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -166,7 +167,7 @@ public class ExpenseServiceImpl implements ExpenseService {
 
         expense.setVoided(true);
         expense.setVoidedReason(reason);
-        expense.setVoidedAt(Instant.now());
+        expense.setVoidedAt(Instant.now().truncatedTo(ChronoUnit.MICROS));
         expense.setVoidedBy(currentActorProvider.username());
         Expense saved = expenseRepository.saveAndFlush(expense);
         return expenseMapper.toResponse(saved);

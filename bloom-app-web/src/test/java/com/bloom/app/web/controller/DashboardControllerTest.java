@@ -67,7 +67,7 @@ class DashboardControllerTest {
             .andExpect(jsonPath("$.data.freshUntil").value("2026-09-11T18:35:00Z"))
             .andExpect(jsonPath("$.data.businessDate").value("2026-09-12"))
             .andExpect(jsonPath("$.data.storeZoneId").value("Asia/Jakarta"))
-            .andExpect(jsonPath("$.data.salesToday.salesAmount").value(25.125))
+            .andExpect(jsonPath("$.data.salesToday.salesAmount").value(25))
             .andExpect(jsonPath("$.data.salesToday.transactionCount").value(2))
             .andExpect(jsonPath("$.data.salesToday.periodStart")
                 .value("2026-09-11T17:00:00Z"))
@@ -78,12 +78,12 @@ class DashboardControllerTest {
             .andExpect(jsonPath("$.data.salesToday.drillDown.reference").value(nullValue()))
             .andExpect(jsonPath("$.data.salesLast7Days.periodStartDate").value("2026-09-06"))
             .andExpect(jsonPath("$.data.salesLast7Days.periodEndDate").value("2026-09-12"))
-            .andExpect(jsonPath("$.data.salesLast7Days.totalSalesAmount").value(25.125))
+            .andExpect(jsonPath("$.data.salesLast7Days.totalSalesAmount").value(25))
             .andExpect(jsonPath("$.data.salesLast7Days.totalTransactionCount").value(2))
             .andExpect(jsonPath("$.data.salesLast7Days.days.length()").value(7))
             .andExpect(jsonPath("$.data.salesLast7Days.days[0].businessDate")
                 .value("2026-09-06"))
-            .andExpect(jsonPath("$.data.salesLast7Days.days[6].salesAmount").value(25.125))
+            .andExpect(jsonPath("$.data.salesLast7Days.days[6].salesAmount").value(25))
             .andExpect(jsonPath("$.data.salesLast7Days.drillDown.destination")
                 .value("SALES_HISTORY"))
             .andExpect(jsonPath("$.data.stockAttention.outOfStockCount").value(1))
@@ -98,21 +98,21 @@ class DashboardControllerTest {
                 .value("ITEM_LIST"))
             .andExpect(jsonPath("$.data.currentCashSession.state").value("OPEN"))
             .andExpect(jsonPath("$.data.currentCashSession.sessionId").value(7))
-            .andExpect(jsonPath("$.data.currentCashSession.totalCashIn").value(25.125))
-            .andExpect(jsonPath("$.data.currentCashSession.totalCashOut").value(3.5))
-            .andExpect(jsonPath("$.data.currentCashSession.expectedClosingCash").value(121.625))
-            .andExpect(jsonPath("$.data.currentCashSession.activeExpenseAmount").value(3.5))
+            .andExpect(jsonPath("$.data.currentCashSession.totalCashIn").value(25))
+            .andExpect(jsonPath("$.data.currentCashSession.totalCashOut").value(4))
+            .andExpect(jsonPath("$.data.currentCashSession.expectedClosingCash").value(121))
+            .andExpect(jsonPath("$.data.currentCashSession.activeExpenseAmount").value(4))
             .andExpect(jsonPath("$.data.currentCashSession.activeExpenseCount").value(1))
             .andExpect(jsonPath("$.data.currentCashSession.drillDowns[0].destination")
                 .value("CASH_SESSION_DETAIL"))
             .andExpect(jsonPath("$.data.currentCashSession.drillDowns[0].reference").value("7"))
             .andExpect(jsonPath("$.data.currentCashSession.drillDowns[1].destination")
                 .value("EXPENSE_HISTORY"))
-            .andExpect(jsonPath("$.data.supplierPayables.outstandingAmount").value(19.875))
+            .andExpect(jsonPath("$.data.supplierPayables.outstandingAmount").value(20))
             .andExpect(jsonPath("$.data.supplierPayables.openReceiptCount").value(2))
             .andExpect(jsonPath("$.data.supplierPayables.drillDown.destination").value("PAYABLES"))
             .andExpect(content().string(org.hamcrest.Matchers.containsString(
-                "\"salesAmount\":25.1250")))
+                "\"salesAmount\":25")))
             .andExpect(content().string(org.hamcrest.Matchers.not(
                 org.hamcrest.Matchers.containsString("Rp"))));
     }
@@ -169,8 +169,8 @@ class DashboardControllerTest {
     private OperationalDashboardResponse openResponse() {
         LocalDate date = LocalDate.parse("2026-09-12");
         return baseResponse()
-            .salesToday(sales(date, "25.1250", 2))
-            .salesLast7Days(salesLast7Days(date, "25.1250", 2))
+            .salesToday(sales(date, "25", 2))
+            .salesLast7Days(salesLast7Days(date, "25", 2))
             .stockAttention(DashboardStockAttentionResponse.builder()
                 .outOfStockCount(1)
                 .lowStockCount(1)
@@ -192,10 +192,10 @@ class DashboardControllerTest {
                 .openedAt(Instant.parse("2026-09-11T17:05:00Z"))
                 .openedBy("cashier")
                 .openingCash(new BigDecimal("100.0000"))
-                .totalCashIn(new BigDecimal("25.1250"))
-                .totalCashOut(new BigDecimal("3.5000"))
-                .expectedClosingCash(new BigDecimal("121.6250"))
-                .activeExpenseAmount(new BigDecimal("3.5000"))
+                .totalCashIn(new BigDecimal("25"))
+                .totalCashOut(new BigDecimal("4"))
+                .expectedClosingCash(new BigDecimal("121"))
+                .activeExpenseAmount(new BigDecimal("4"))
                 .activeExpenseCount(1L)
                 .drillDowns(List.of(
                     DashboardDrillDownResponse.builder()
@@ -204,7 +204,7 @@ class DashboardControllerTest {
                         .build(),
                     drill(DashboardDrillDownDestination.EXPENSE_HISTORY)))
                 .build())
-            .supplierPayables(payables("19.8750", 2))
+            .supplierPayables(payables("20", 2))
             .build();
     }
 

@@ -53,7 +53,7 @@ public class Item {
     private String sku;
 
     private String description;
-    @Column(nullable = false, precision = 19, scale = 4)
+    @Column(nullable = false, precision = 15, scale = 0)
     private BigDecimal price;
 
     @Enumerated(EnumType.STRING)

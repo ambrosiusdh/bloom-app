@@ -1,10 +1,11 @@
 package com.bloom.app.api.dto.request.goodsreceipt;
 
+import com.bloom.app.api.validation.WholeRupiah;
+import io.swagger.v3.oas.annotations.media.Schema;
 import com.bloom.app.domain.enums.StockLocation;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Positive;
-import jakarta.validation.constraints.Digits;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -27,7 +28,9 @@ public class CreateGoodsReceiptItemRequest {
 
     @NotNull(message = "Purchase price is required")
     @Positive(message = "Purchase price must be positive")
-    @Digits(integer = 15, fraction = 4, message = "Purchase price must fit NUMERIC(19,4)")
+    @WholeRupiah
+    @Schema(description = "Whole rupiah, up to 15 digits", maximum = "999999999999999",
+        multipleOf = 1, example = "12500")
     private BigDecimal purchasePrice;
 
     @NotNull(message = "Stock location is required")

@@ -27,7 +27,7 @@ Idempotency-Key: <one stable client-generated key>
     {
       "itemSku": "FABRIC-001",
       "quantity": "1.2500",
-      "purchasePrice": "10.0000",
+      "purchasePrice": 10,
       "stockLocation": "STORE"
     }
   ],
@@ -87,9 +87,8 @@ zero outstanding. It does not change the receipt's `POSTED` status.
 
 - Supported recorded methods are exactly `CASH`, `QRIS`, and `BANK_TRANSFER`. No payment provider
   or bank/QR service is called.
-- The amount must be positive, fit `NUMERIC(19,4)` (at most 15 integer digits and 4 fractional
-  digits), and not exceed the server-calculated receipt total. Excess precision is rejected,
-  including a fifth trailing zero; amounts are not silently rounded.
+- The amount must be positive, fit `NUMERIC(15,0)`, and be at most the server-calculated receipt
+  total. Values such as `12500.00` are accepted as whole rupiah. A nonzero fraction is rejected.
 - `paidAt` is required and must not be in the future. `reference` and `note` are optional, each
   at most 255 supplied characters; their existing trimming and blank-to-null rules apply.
 - CASH requires an open cash session. Its effective payment time must not predate that session.
@@ -175,6 +174,11 @@ retains its existing contains-search behavior. Movement source IDs and full refe
 are preserved for original and reversal movements.
 
 ## Errors and frontend behavior
+
+The later [supplier-payment amount validation contract](supplier-payment-amount-validation.md)
+adds `field`, `validationCode`, and overpayment `maximumAmount` metadata while preserving the
+statuses and legacy message/error types below. It also documents the frontend sign-conversion
+defect and the distinction between received values and the user's earlier input.
 
 | HTTP | Existing envelope fields | Frontend action |
 | --- | --- | --- |

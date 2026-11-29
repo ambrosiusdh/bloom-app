@@ -11,7 +11,7 @@ erDiagram
     ITEM {
         BIGINT id PK
         VARCHAR name
-        NUMERIC(19,4) price
+        NUMERIC(15,0) price
         NUMERIC(19,4) stock_store
         NUMERIC(19,4) stock_warehouse
     }
