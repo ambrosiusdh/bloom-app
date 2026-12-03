@@ -112,8 +112,8 @@ public class CashSessionServiceImpl implements CashSessionService {
             pageable.getPageSize(),
             Sort.by(Sort.Order.desc("recordedAt"), Sort.Order.desc("id"))
         );
-        return cashMovementRepository.findBySessionId(sessionId, effectivePageable)
-            .map(cashMovementMapper::toResponse);
+        return cashMovementRepository.findHistoryBySessionId(sessionId, effectivePageable)
+            .map(cashMovementMapper::toHistoryResponse);
     }
 
     @Override
@@ -151,10 +151,11 @@ public class CashSessionServiceImpl implements CashSessionService {
 
         CashReconciliationCalculator.Calculation calculation =
             reconciliationCalculator.calculate(session);
-        session.setExpectedClosingCash(calculation.expectedClosingCash());
+        session.setExpectedClosingCash(CashMoneyUtil.requireAmount(
+            calculation.expectedClosingCash(), "Expected closing cash"));
         session.setActualClosingCash(actualClosingCash);
-        session.setDifference(CashMoneyUtil.reconciliationBoundary(
-            actualClosingCash.subtract(calculation.expectedClosingCash())));
+        session.setDifference(CashMoneyUtil.requireAmount(
+            actualClosingCash.subtract(calculation.expectedClosingCash()), "Cash difference"));
         session.setClosedAt(Instant.now());
         session.setClosedBy(currentActorProvider.user());
         session.setStatus(CashSessionStatus.CLOSED);

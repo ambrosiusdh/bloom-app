@@ -28,7 +28,8 @@ public class GoodsReceiptController {
     private final GoodsReceiptService goodsReceiptService;
 
     @PostMapping
-    @Operation(summary = "Create Goods Receipt", description = "Create a new goods receipt.")
+    @Operation(summary = "Create Goods Receipt", description = "Atomically post a receipt and optional initial recorded payment. "
+        + "Omit code for generation or supply a unique custom code. Resolve unknown outcomes through the read-only submission endpoint.")
     public ResponseEntity<ApiResponse<GoodsReceiptResponse>> createGoodsReceipt(
         @RequestHeader("Idempotency-Key")
         @NotBlank(message = "Idempotency-Key header is required")
@@ -40,19 +41,42 @@ public class GoodsReceiptController {
         return ResponseHelper.created("Goods Receipt created successfully", response);
     }
 
-    @PostMapping("/{code}/cancel")
+    @GetMapping("/submission")
+    @Operation(summary = "Resolve a receipt submission by its original idempotency key",
+        description = "Read a committed receipt and initial payment without resubmitting. A missing result is not proof the original request failed.")
+    public ResponseEntity<ApiResponse<GoodsReceiptResponse>> getGoodsReceiptSubmission(
+        @RequestHeader("Idempotency-Key")
+        @NotBlank(message = "Idempotency-Key header is required")
+        @Size(max = 100, message = "Idempotency-Key must not exceed 100 characters") String idempotencyKey
+    ) {
+        return ResponseHelper.ok(goodsReceiptService.getGoodsReceiptSubmission(idempotencyKey));
+    }
+
+    @PostMapping("/cancel")
     @Operation(
         summary = "Cancel Goods Receipt",
-        description = "Cancel a posted receipt with compensating stock movements."
+        description = "Cancel a posted receipt with no payment history, using its code as a query parameter."
     )
     public ResponseEntity<ApiResponse<GoodsReceiptResponse>> cancelGoodsReceipt(
-        @PathVariable
+        @RequestParam
         @NotBlank(message = "Goods receipt code is required")
         @Size(max = 100, message = "Goods receipt code must not exceed 100 characters")
         String code,
         @Valid @RequestBody CancelGoodsReceiptRequest request
     ) {
         return ResponseHelper.ok(goodsReceiptService.cancelGoodsReceipt(code, request));
+    }
+
+    @PostMapping("/{code}/cancel")
+    @Operation(summary = "Cancel Goods Receipt by path (legacy)", deprecated = true)
+    public ResponseEntity<ApiResponse<GoodsReceiptResponse>> cancelGoodsReceiptByPath(
+        @PathVariable
+        @NotBlank(message = "Goods receipt code is required")
+        @Size(max = 100, message = "Goods receipt code must not exceed 100 characters")
+        String code,
+        @Valid @RequestBody CancelGoodsReceiptRequest request
+    ) {
+        return cancelGoodsReceipt(code, request);
     }
 
     @GetMapping("/details")

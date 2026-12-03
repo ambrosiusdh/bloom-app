@@ -45,10 +45,10 @@ public class GoodsReceiptItem {
     @Column(name = "quantity", nullable = false, precision = 19, scale = 4, updatable = false)
     private BigDecimal quantity;
 
-    @Column(name = "purchase_price", nullable = false, precision = 19, scale = 4, updatable = false)
+    @Column(name = "purchase_price", nullable = false, precision = 15, scale = 0, updatable = false)
     private BigDecimal purchasePrice;
 
-    @Column(name = "line_total", nullable = false, precision = 19, scale = 4, updatable = false)
+    @Column(name = "line_total", nullable = false, precision = 15, scale = 0, updatable = false)
     private BigDecimal lineTotal;
 
     @Enumerated(EnumType.STRING)

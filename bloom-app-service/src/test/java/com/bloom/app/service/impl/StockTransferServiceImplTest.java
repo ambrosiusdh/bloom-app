@@ -10,16 +10,18 @@ import com.bloom.app.domain.enums.MovementSourceType;
 import com.bloom.app.domain.enums.MovementType;
 import com.bloom.app.domain.enums.StockLocation;
 import com.bloom.app.domain.exception.IdempotencyConflictException;
-import com.bloom.app.domain.exception.InsufficientStockException;
+import com.bloom.app.domain.exception.StockTransferValidationException;
 import com.bloom.app.domain.model.Item;
 import com.bloom.app.domain.model.StockTransfer;
 import com.bloom.app.domain.model.StockTransferLine;
 import com.bloom.app.domain.model.UnitOfMeasure;
 import com.bloom.app.persistence.repository.ItemRepository;
 import com.bloom.app.persistence.repository.StockTransferRepository;
+import com.bloom.app.persistence.repository.StockMovementRepository;
 import com.bloom.app.service.DocumentCounterService;
 import com.bloom.app.service.StockMovementService;
 import com.bloom.app.service.mapper.StockTransferMapper;
+import com.bloom.app.service.mapper.StockMovementMapper;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 import org.springframework.data.domain.PageImpl;
@@ -51,12 +53,16 @@ class StockTransferServiceImplTest {
     private final StockTransferMapper stockTransferMapper = mock(StockTransferMapper.class);
     private final StockMovementService stockMovementService = mock(StockMovementService.class);
     private final DocumentCounterService documentCounterService = mock(DocumentCounterService.class);
+    private final StockMovementRepository stockMovementRepository = mock(StockMovementRepository.class);
+    private final StockMovementMapper stockMovementMapper = mock(StockMovementMapper.class);
     private final StockTransferServiceImpl service = new StockTransferServiceImpl(
         stockTransferRepository,
         itemRepository,
         stockTransferMapper,
         stockMovementService,
-        documentCounterService
+        documentCounterService,
+        stockMovementRepository,
+        stockMovementMapper
     );
 
     @Test
@@ -186,7 +192,7 @@ class StockTransferServiceImplTest {
             .thenReturn(List.of(item));
 
         assertThatThrownBy(() -> service.createStockTransfer("stock-key", request))
-            .isInstanceOf(InsufficientStockException.class)
+            .isInstanceOf(StockTransferValidationException.class)
             .hasMessageContaining("STORE");
 
         verify(stockTransferRepository, never()).saveAndFlush(any());
@@ -274,6 +280,7 @@ class StockTransferServiceImplTest {
             .id(id)
             .sku(sku)
             .name("Name " + sku)
+            .active(true)
             .baseUnitOfMeasure(UnitOfMeasure.METER)
             .fractionalQuantityAllowed(fractionalQuantityAllowed)
             .stockStore(new BigDecimal(storeStock))

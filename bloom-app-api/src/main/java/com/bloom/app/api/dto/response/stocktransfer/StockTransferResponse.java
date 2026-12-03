@@ -1,6 +1,7 @@
 package com.bloom.app.api.dto.response.stocktransfer;
 
 import com.bloom.app.domain.enums.StockLocation;
+import com.bloom.app.api.dto.response.stockmovement.StockMovementResponse;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -23,4 +24,5 @@ public class StockTransferResponse {
     private String createdBy;
     private Instant createdAt;
     private List<StockTransferLineResponse> lines;
+    private List<StockMovementResponse> movements;
 }

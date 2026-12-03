@@ -23,9 +23,9 @@ Repository names are used where they already exist: `Item`, `Sale`, `SaleItem`, 
 |---|---|
 | R1-01 | PostgreSQL schema is managed exclusively by Flyway. |
 | R1-02 | After schema alignment, Hibernate uses `ddl-auto=validate`. Hibernate must never generate DDL. |
-| R1-03 | Money and inventory quantities use Java `BigDecimal` and PostgreSQL `NUMERIC(19,4)`. |
+| R1-03 | Money and inventory quantities use Java `BigDecimal`. PostgreSQL stores whole rupiah as `NUMERIC(15,0)` and inventory quantities as `NUMERIC(19,4)`. |
 | R1-04 | Quantity input may have at most four decimal places and must not be silently rounded. |
-| R1-05 | Money uses `RoundingMode.HALF_UP` at the calculation boundaries documented below. |
+| R1-05 | Sale and goods receipt line amounts round to whole rupiah using `RoundingMode.HALF_UP`. |
 | R1-06 | `Item` has `baseUnitOfMeasure`, `fractionalQuantityAllowed`, `stockStore`, and `stockWarehouse`. |
 | R1-07 | Package conversion, including ROLL-to-METER conversion, is outside Release 1. |
 | R1-08 | An item's `baseUnitOfMeasure` and `fractionalQuantityAllowed` cannot change after that item has any stock movement. |
@@ -121,18 +121,19 @@ Deployment must run Flyway migrations before Hibernate validation. A validation 
 
 ### Storage and Java types
 
-Every monetary value and every inventory quantity uses:
+Java uses `BigDecimal` for money and inventory quantities. PostgreSQL stores catalog and unit prices,
+line amounts, document amounts, payments, expenses, cash movements, and cash session amounts as
+`NUMERIC(15,0)`. It stores inventory quantities and stock balances as `NUMERIC(19,4)`.
 
-- Java: `BigDecimal`
-- PostgreSQL: `NUMERIC(19,4)`
+Money is denominated in IDR. The API accepts whole values such as `12500` and `12500.00` and
+rejects nonzero fractions such as `12500.01`. A stored monetary field has an absolute maximum of
+`999999999999999` rupiah. Document and drawer amounts follow their existing sign rules. Report
+aggregates can exceed the limit for one field. Monetary JSON fields remain numeric.
 
-This includes, at minimum:
-
-- `Item.price`, `Item.stockStore`, and `Item.stockWarehouse`
-- quantities and before/after balances in `SaleItem`, `GoodsReceiptItem`, `StockAdjustmentItem`, and `StockMovement`
-- purchase price, sale unit price, line subtotals, document subtotals, discounts, totals, payment amounts, expense amounts, and cash-session amounts
-
-Binary floating-point types (`float`, `double`, `REAL`, and `DOUBLE PRECISION`) must not represent money or inventory quantity.
+Flyway V24 checks existing monetary columns before converting them. If a column has fractional or
+non-finite amounts, the migration fails and reports the affected columns and row counts. Resolve
+the reported rows before rerunning Flyway, preserving the relationship between ledger entries and
+balances. The migration converts values such as `12500.0000` exactly.
 
 ### Quantity validation
 
@@ -157,14 +158,20 @@ Examples:
 
 ### Money calculation boundaries
 
-`RoundingMode.HALF_UP` is used only when a calculated monetary result crosses one of these boundaries:
+Multiply the quantity by its unit price at full precision, then round to scale zero using `HALF_UP`
+once per persisted sale or goods receipt line. Sales first combine request lines for the same item
+and stock location. Two persisted lines of `0.5 × 10005` each round to `5003` and sum to `10006`.
+Each goods receipt line and each final document total must be positive. A sale line may be zero.
 
-1. **Line boundary:** `quantity × unitPrice` becomes a persisted sale or receipt line subtotal.
-2. **Document boundary:** line subtotals and an entered discount become a persisted sale or goods-receipt subtotal/total.
-3. **Payment boundary:** a calculated amount to apply to accounts payable becomes a persisted supplier-payment amount.
-4. **Cash reconciliation boundary:** aggregated cash activity becomes expected closing cash or session variance.
+Document totals sum the rounded lines and subtract the entered discount where applicable. Cash
+change, supplier balances, expected drawer cash, and cash differences use exact arithmetic on these
+whole amounts. Excel currency cells are numeric and display zero decimal places.
 
-At each boundary, the result is normalized to scale four with `HALF_UP`. Intermediate operations inside one boundary retain their available decimal precision. Monetary inputs and outputs must be represented as decimal values, never converted through `double`.
+The web client should validate whole rupiah in catalog price editing, checkout discounts and
+tendered amounts, goods receipt unit prices and initial payments, standalone supplier payments,
+drawer expenses, and opening and closing cash forms. Checkout estimates should aggregate by item
+and stock location before rounding each line. Goods receipt estimates should round each submitted
+line. Use the server's recorded amounts for confirmations and reconciliation.
 
 ## Item and stock contract
 
@@ -190,6 +197,40 @@ The public item list and detail responses expose the same inventory state: `acti
 `hasStockMovements` is true when at least one `StockMovement` exists for the item. Both lock fields are true exactly when `hasStockMovements` is true, because both measurement rules become immutable at the first movement. The separate lock fields are retained so clients consume explicit server policy rather than infer it from balances or assume both policies will always evolve together.
 
 `stockStore` and `stockWarehouse` are independent quantities. Clients must not merge them. The legacy `stockQuantity` response field was temporary compatibility only and was removed in the Release 1 destructive-contract cleanup. Clients must use `stockStore` and `stockWarehouse`; no aggregate inventory response field is authoritative.
+
+### Duplicate SKU response
+
+`POST /api/items` and `PUT /api/items/{sku}` reject a SKU already assigned to
+another item with HTTP **409 Conflict** and this JSON error envelope:
+
+```json
+{
+  "success": false,
+  "code": "item_sku_already_exists",
+  "errorType": "ItemSkuAlreadyExistsException",
+  "message": "Item SKU already exists: EXAMPLE-001",
+  "field": "sku",
+  "rejectedValue": "EXAMPLE-001"
+}
+```
+
+Clients identify this condition by the stable `code`, associate it with `field`,
+and may use `rejectedValue` in localized feedback. They must not infer a duplicate
+SKU from every 409 response or parse the English `message`. A rejected submission
+keeps the user on the form with entered values, including opening quantities,
+and permits correction and resubmission without automatic retry.
+
+Keeping an item's own SKU, or omitting `sku` from an update, remains valid.
+SKU comparison retains the existing exact, case-sensitive database semantics;
+inactive items also reserve their SKU. Both flows check availability before
+mapping changes. PostgreSQL's existing `items_sku_key` unique constraint remains
+the final authority if availability changes concurrently. Only SQLSTATE `23505`
+for that named constraint is translated to this conflict; unrelated integrity
+failures retain their existing error mapping.
+
+Rejected creates and updates roll back the transaction and leave existing item
+data, balances, and stock movements unchanged. Creation flushes the item before
+recording any opening-balance movements.
 
 ### Stock authority
 
@@ -282,6 +323,98 @@ Only `POST /api/stock-adjustments` returns the posting result wrapper. List and 
 
 The concrete `StockMovementResponse` also retains its existing `item` field. No persisted idempotency key is approved for stock-adjustment POST in Release 1. A client must disable duplicate submission while a request is pending and must not automatically retry after an ambiguous timeout.
 
+## Stock transfer API contract
+
+`POST /api/stock-transfers` accepts a shared `sourceLocation` and `destinationLocation`
+(`STORE` or `WAREHOUSE`), an optional `description` (note, maximum 255 characters), and
+`lines: [{itemSku, quantity, unitOfMeasure}]`. A single-item transfer uses the same
+one-element array as before. Quantities can be JSON decimal numbers or decimal strings.
+`Idempotency-Key` remains required and is trimmed, nonblank, and at most 100 characters.
+
+All lines are validated before generating a reference or writing balances, transfers,
+lines, or movements. Locations must differ; trimmed SKUs must be distinct and identify
+active items; the supplied UOM must equal the item's base UOM. Quantities must be
+positive, have at most four decimal places, respect the item's fractional setting,
+and fit `NUMERIC(19,4)` (maximum `999999999999999.9999`). Source stock must cover each
+line, and resulting destination stock must fit the same numeric range. Item rows are
+locked by ascending ID. Every line receives one source OUT and one destination IN
+movement, with `sourceType=TRANSFER`, `sourceId=parent.id`, and
+`referenceNo=parent.code`. All writes share one transaction, including rollback when
+a movement write fails. Combined stock per item is preserved.
+
+The 201 response is the existing `{success,message,code,data}` envelope. `data` contains
+`id`, `code` (parent reference), `requestKey`, `sourceLocation`, `destinationLocation`,
+`description`, `createdBy`, `createdAt`, `lines`, and the additive `movements` array.
+Each line contains `id`, `itemId`, immutable `itemSku`, `itemName`, `unitOfMeasure`,
+and `quantity` snapshots. Each movement uses `StockMovementResponse`: `id`, `item`,
+`sourceType`, `sourceId`, `movementType`, `adjustmentActionType`, `location`, `quantity`,
+`qtyBefore`, `qtyAfter`, `referenceNo`, `createdBy`, and `createdAt`, ordered by ID.
+The nested movement `item` is current item metadata; use transfer-line snapshots for
+historical display. Created lines are persisted in ascending item-ID order, so clients
+must match results by item rather than assume request-array order. Old parents and
+single-line transfers remain readable, including
+when their items have since been renamed or deactivated. A parent with no associated
+ledger rows returns `movements: []`; the API does not fabricate missing history.
+
+`GET /api/stock-transfers/details?code=<URL-encoded reference>` returns that detail in
+`data`, or 404 when absent. A transfer movement's `referenceNo` resolves through this
+endpoint; `sourceId` is the same persisted parent ID. `GET /api/stock-transfers` returns
+`data` as a Spring Page of summaries (`id`, `code`, locations, `description`, `lineCount`,
+creator, timestamp). Supported filters: `code`, `itemId`, `sourceLocation`,
+`destinationLocation`, `createdFrom`, `createdTo`; request `page` is one-based and
+response `data.number` is zero-based. Ordering is `createdAt DESC, id DESC`.
+
+Business validation returns HTTP 400, preserving a readable message and adding indexed
+errors. Validation stops at the first business failure; correct it before resubmission:
+
+```json
+{
+  "success": false,
+  "code": 400,
+  "errorType": "StockTransferValidationException",
+  "message": "Insufficient stock for item CABLE at STORE: available 2.0000, requested 3",
+  "errors": [{
+    "field": "lines[1].quantity",
+    "lineIndex": 1,
+    "itemSku": "CABLE",
+    "code": "INSUFFICIENT_STOCK",
+    "message": "Insufficient stock for item CABLE at STORE: available 2.0000, requested 3"
+  }]
+}
+```
+
+`lineIndex` is zero-based and null for shared fields. Business codes include `REQUIRED`,
+`TOO_LONG`, `SAME_LOCATION`, `DUPLICATE_ITEM`, `ITEM_NOT_FOUND`, `ITEM_INACTIVE`,
+`UNIT_MISMATCH`, `INVALID_QUANTITY`, `QUANTITY_OUT_OF_RANGE`, `INSUFFICIENT_STOCK`,
+and `DESTINATION_STOCK_OVERFLOW`. Duplicate SKUs reach service validation so the
+affected line is identified. Existing Bean Validation retains HTTP 400 with
+`errorType: "ValidationFailed"` and `message: [{field,message}]`; clients must handle
+both formats. Unknown items now return indexed HTTP 400 rather than an unindexed 404.
+
+The existing explicit request-key design is preserved: canonical SHA-256 of shared
+locations, trimmed note, and SKU-sorted lines (trimmed SKU, normalized quantity, UOM),
+an advisory transaction lock per key, and a persisted unique key/hash. An identical
+key/payload resolves to the same parent; changed semantic payload returns HTTP 409
+`IdempotencyConflictException`. Movement `item` metadata may change between reads.
+This change adds no automatic retry behavior or broader retry guarantee. An ambiguous
+network outcome is not a confirmed rejection; clients retain the original key/payload
+for explicit recovery and must not automatically resubmit.
+
+## Barcode PDF output contract
+
+`GET /api/items/barcode/category/{categoryCode}` returns a raw `application/pdf` download containing
+exactly one barcode label for every active item currently assigned to the identified category. Labels
+are ordered by SKU ascending and use the same A4, three-column layout as the existing single-item and
+bulk barcode PDF endpoints. The download is named `barcodes-category-{categoryCode}.pdf`.
+
+Category barcode generation has a maximum of 100 labels. A missing category returns HTTP 404. An
+inactive category, a category with no active items, or a category with more than 100 active items
+returns HTTP 400; an over-limit category is never truncated or split into multiple downloads. Inactive
+items historically linked to the category are not included.
+
+Generating or downloading a barcode PDF is separate from acknowledging that labels were physically
+printed. It performs no item, inventory, stock, price, payment, or other financial-state mutation.
+
 ## Supplier receipt, accounts-payable, and payment contract
 
 ### Domain boundary
@@ -312,21 +445,22 @@ For a `QRIS` sale, `Sale.paidAmount` is the externally confirmed settlement inpu
 
 ### Receipt and payment lifecycle
 
-Release 1 does not require a new receipt status enum. Its minimum lifecycle is:
+Goods receipts use `POSTED` and `CANCELLED`. Their lifecycle is:
 
 1. Validate a `GoodsReceipt`, all `GoodsReceiptItem` lines, the supplier, money, quantities, and stock locations.
 2. Persist the receipt and its lines, calculate its financial totals, and create its stock movements atomically.
 3. Once recorded, the receipt increases supplier accounts payable by its derived total.
 4. Record zero or more supplier payments against accounts payable using only `CASH`, `BANK_TRANSFER`, or `QRIS`.
-5. Each recorded supplier payment reduces the outstanding payable by its applied amount.
+5. Each active supplier payment reduces the outstanding payable by its applied amount. Voiding a payment restores its applied amount to the payable.
 6. A receipt is financially settled when its outstanding amount is zero; this is a derived condition and does not require a stored status.
+7. An authorized user may cancel a posted receipt with no recorded payment history through the audited reversal command below. A cancelled receipt contributes zero outstanding payable.
 
 ```text
 goods receipt total
   = sum(rounded goods-receipt line subtotals)
 
 supplier amount paid
-  = sum(recorded supplier payments applied to the receipt)
+  = sum(non-voided supplier payments applied to the receipt)
 
 supplier amount outstanding
   = goods receipt total - supplier amount paid
@@ -334,7 +468,8 @@ supplier amount outstanding
 
 Only a `CASH` supplier payment reduces drawer cash. It must belong to the currently open `CashSession` and must be rejected when no session is open. `BANK_TRANSFER` and `QRIS` supplier payments have no physical drawer effect.
 
-The allocation rules for payments that cover more than one receipt, overpayments, and supplier credits are unresolved. Release 1 implementation must not invent those behaviors.
+Payments apply to one receipt and must not exceed its outstanding amount. Allocation across more
+than one receipt and supplier credits remain outside scope.
 
 The canonical supplier-payment routes carry the receipt code as a query parameter because receipt
 codes may contain `/`:
@@ -349,7 +484,92 @@ compatibility routes for existing clients with path-safe receipt codes. New clie
 query-parameter routes. Omitting the required `code` query parameter returns the normal HTTP 400
 request-validation response.
 
+### Supplier-payment void (BE-14)
+
+The Release 1 backend supports audited supplier-payment voids. The BE-14 supplier-payment ledger
+was merged into Release 1 in PR #25 (`2387f16`), and the
+[V18 runbook](../operations/v18-supplier-payment-ledger-migration.md#release-1-correction-boundary)
+documents the original-session boundary. The FE-28 roadmap explicitly excludes a payment reversal
+UI. Its absence in the Release 1 screens is a frontend scope gap. The backend endpoint is available
+for the policy documented here.
+
+An authenticated client sends `POST /api/supplier-payments/{paymentId}/void` with a positive payment
+ID and JSON `{"reason":"Duplicate payment"}`. The API requires a nonblank reason of at most 255
+characters and trims it before storing it. There is no `Idempotency-Key` or version precondition.
+
+| Payment state | First void eligibility |
+| --- | --- |
+| Active `CASH` | The payment's original `cashSessionId` must still be `OPEN`. The command rechecks session state under lock. |
+| Active `BANK_TRANSFER` or `QRIS` | Eligible independently of drawer sessions. |
+| Already voided | A valid repeat returns the stored first-void result, including after the original CASH session closes. |
+
+The response uses HTTP 200 and `ApiResponse<SupplierPaymentResponse>`. `data.voided` is `true`,
+`data.voidReason` is the stored reason, `data.voidedAt` is the stored timestamp, and `data.voidedBy`
+is the authenticated actor who performed the first void. The original payment identity, amount,
+method, receipt, session link, and recording audit remain in the response and payment history.
+An invalid reason returns HTTP 400. An unknown payment returns HTTP 404 with
+`errorType: ResourceNotFoundException`. A first CASH void after the original session closes returns
+HTTP 409 with `errorType: CashSessionConflictException`.
+
+The history response exposes `voided`, `paymentMethod`, and `cashSessionId` for display. For an
+active CASH payment, read `/api/cash-sessions/{cashSessionId}` for eligibility at display time.
+The payment response has no `canVoid` field. A repeat with a different valid reason preserves the
+first audit and creates no additional financial effects.
+
+A first void removes the payment from paid totals and restores the corresponding outstanding
+amount. For CASH, the same transaction records one `SUPPLIER_PAYMENT_REVERSAL` cash-in movement
+in the original session. The original cash-out entry remains. BANK_TRANSFER and QRIS voids affect
+only the payable and audit record. This endpoint records a correction in Bloom's ledger.
+
+After success, use `GET /api/goods-receipts/payments?code={encodedReceiptCode}` for payment history,
+`GET /api/goods-receipts/details?code={encodedReceiptCode}` for `data.paidAmount`,
+`data.outstandingAmount`, and `data.paymentStatus`, and `GET /api/cash-sessions/{cashSessionId}`
+for the original drawer's `data.expectedClosingCash` after a CASH void.
+
+### Supplier reactivation and unpaid receipt cancellation
+
+Both commands require an authenticated Bloom session, following the existing supplier and goods
+receipt access policy. Reactivate with `PATCH /api/suppliers/{code}/activation` and `{"active":true}`.
+The 200 response contains the same supplier with `data.active: true`; a missing supplier returns
+404 with `code: supplier_not_found`. Deactivation preserves the ID, code, contact details, and
+history. The code remains reserved while inactive. `GET /api/suppliers?active=false` finds inactive
+suppliers; the default and `active=true` search find active suppliers for new receipts.
+
+Cancel with `POST /api/goods-receipts/cancel?code=GR%2FIX-2026%2F0042` and
+`{"reason":"Receiving entry was duplicated"}`. Use a URL-encoded query value so `/` survives
+routing. No idempotency header is required. The old `POST /api/goods-receipts/{code}/cancel` remains
+available for path-safe codes. The reason is required and trimmed.
+
+`GoodsReceiptResponse.canCancel` is true for a `POSTED` receipt with no payment records. Even a
+voided payment makes a receipt ineligible; `paymentStatus: UNPAID` by itself is insufficient.
+Current stock is checked when the command runs. Rejections use the normal error response:
+
+| HTTP | `code` | Meaning |
+| --- | --- | --- |
+| 400 | Standard validation response | Missing/invalid code or missing/blank reason |
+| 404 | `goods_receipt_not_found` | The receipt does not exist |
+| 409 | `goods_receipt_has_payments` | A supplier payment was recorded, even if voided |
+| 409 | `goods_receipt_insufficient_stock` | Reversing the receipt would make an original location's stock negative |
+
+The 200 response keeps the original receipt ID, reference, lines, and financial totals and adds
+`status: CANCELLED`, `canCancel: false`, `cancellationReason`, `cancelledAt`, and `cancelledBy`.
+The receipt stops contributing to supplier and dashboard outstanding payables. It reports zero
+outstanding and retains its derived `paymentStatus: UNPAID`. Reversal movements use
+`GOODS_RECEIPT_CANCELLATION` and link to the original receipt ID and reference. They reverse the
+exact sum of the posted lines for each item and original location. A shortage rolls back every
+change. Cancellation and payment creation serialize on the receipt row, and retrying cancellation
+returns the original audit data without creating another reversal.
+
+Deploy the backend with Flyway V23 before the frontend. V23 replaces the cancellation trigger's
+function to include voided payments. It changes no existing records and requires no backfill.
+
 ### Goods-receipt calendar filter contract
+
+The [Round 4 receipt creation contract](../operations/round4-receipt-creation-contract.md) defines
+optional custom `code`, atomic optional `initialPayment`, expanded create/replay payment results,
+persisted retry protection, and the exact `exactCode` history filter. Automatic generation and
+unpaid creation remain defaults. That contract supersedes the earlier optional-feature exclusion
+for these capabilities; no historical data or prior migration is rewritten.
 
 `GET /api/goods-receipts` accepts optional `receivedDateFrom` and `receivedDateTo` as ISO calendar
 dates (`YYYY-MM-DD`), not `Instant` strings. The backend interprets those dates using the canonical
@@ -391,11 +611,19 @@ so their historical receipts are readable. The filter composes with `code`, `sup
 `receivedDateFrom`, and `receivedDateTo`, and preserves the endpoint's existing paging and requested
 sorting behavior.
 
+For goods-receipt history and the supplier-payables drill-down, the default newest-first order is
+`createdAt DESC, id DESC`. `createdAt` is the persisted receipt creation timestamp. `receivedDate`
+is the received timestamp used for calendar filtering. The unique receipt `id` places the higher
+ID first when creation timestamps match. PostgreSQL applies this order to all matching receipts
+before pagination, with or without filters. FE can omit `sort` or send `sort=createdAt,id,desc`
+for the same order. Other explicit sorts retain their requested order and receive a final `id DESC`
+tie-breaker when they omit `id`.
+
 Each page continues to return the existing `GoodsReceiptResponse`. Receipt read models are loaded in
-bulk for the selected page, and non-voided supplier payments are aggregated in one bounded query for
-all selected receipt IDs. The backend remains authoritative for `totalAmount`, `paidAmount`,
-`outstandingAmount`, and `paymentStatus`; cancelled-receipt and voided-payment semantics are
-unchanged, and clients do not aggregate payable balances from receipt rows.
+bulk for the selected page, and one bounded payment query distinguishes receipts with no payment
+history from receipts whose payments were all voided. The backend remains authoritative for
+`totalAmount`, `paidAmount`, `outstandingAmount`, `paymentStatus`, and `canCancel`; clients do not
+aggregate payable balances from receipt rows.
 
 ## Cash-session, sale, and expense contract
 
@@ -488,6 +716,106 @@ opening and closing actors with their session query, so actor mapping does not i
 history row. Open sessions must not fabricate `actualClosingCash`, `difference`, `closedAt`, or
 `closedBy`.
 
+#### Cash movements in session detail
+
+Use the selected session ID for these authenticated, read-only routes. Both support open and
+closed sessions and return HTTP 404 for an unknown session ID.
+
+- `GET /api/cash-sessions/{sessionId}/movements?page=1&size=20` returns
+  `ApiResponse<Page<CashMovementResponse>>` with rows in `data.content`. It uses the one-based
+  query and zero-based response paging convention above. Order is always
+  `recordedAt DESC, id DESC`, even if the client sends a sort. An existing session with no
+  movements returns HTTP 200 with an empty page.
+- `GET /api/cash-sessions/{sessionId}/expected-cash` returns the full-session totals in
+  `data`. The fields are `sessionId`, `openingCash`, `totalCashIn`, `totalCashOut`, and
+  `expectedClosingCash`. The backend calculates
+  `expectedClosingCash = openingCash + totalCashIn - totalCashOut` from the recorded opening
+  cash and movement ledger. Reversals contribute to the gross totals in their own direction.
+  Opening cash appears only in the summary. For opening cash of `100000` and an empty
+  ledger, both movement totals are `0` and expected cash is `100000`.
+
+Each movement includes `id` (row key), `sessionId`, `movementType`, `sourceType`, `sourceId`,
+`referenceNo` (display reference), `amount` (positive whole-rupiah JSON number), `direction` (`IN` or `OUT`),
+`recordedAt` (UTC ledger timestamp), and `actor` (recorded username).
+
+| Movement type | Direction | Source |
+|---|---|---|
+| `SALE_PAYMENT` | `IN` | `SALE`, using net cash collected after change, equal to the sale total |
+| `SUPPLIER_PAYMENT` | `OUT` | `SUPPLIER_PAYMENT`, including initial CASH payments on receipts |
+| `SUPPLIER_PAYMENT_REVERSAL` | `IN` | The same supplier payment |
+| `EXPENSE` | `OUT` | `EXPENSE`, including owner withdrawals recorded as expenses |
+| `EXPENSE_REVERSAL` | `IN` | The same expense |
+
+| Source navigation field | Type | Meaning |
+|---|---|---|
+| `id` | integer | Stable ledger row ID. |
+| `sessionId` | integer | ID of the cash session that owns the movement. |
+| `movementType` | string enum from the table above | Type of the ledger entry. |
+| `sourceType` | `SALE`, `SUPPLIER_PAYMENT`, or `EXPENSE` | Type recorded in the ledger. |
+| `sourceId` | integer | Stable ID of the sale, payment, or expense. A reversal shares the original's source ID. |
+| `referenceNo` | string | Display reference recorded for this movement. A reversal can have a different display reference. |
+| `sourceStatus` | `AVAILABLE` or `UNAVAILABLE` | Whether the source and its navigation destination could be resolved for this session. |
+| `sourceUrl` | string or `null` | API-relative GET URL with any query value already encoded. It is `null` when the source is unavailable. |
+| `paymentId` | integer or `null` | ID of the supplier payment resolved in this cash session. It equals `sourceId` for a resolved payment or its reversal. |
+| `paymentReference` | string or `null` | Canonical `paymentReference` from supplier payment history, shared by the original and reversal. |
+| `receiptId` | integer or `null` | Related receipt's stable ID for an available supplier payment or reversal. |
+| `receiptCode` | string or `null` | Related receipt's raw code, including any slashes. Use this field for the receipt number in the UI. |
+| `originalMovementId` | integer or `null` | Original ledger row's `id` for a supplier-payment or expense reversal when the original is in the same session. |
+
+These fields are present on each movement-history row. IDs are JSON integers backed by Java
+`Long`. Nullable values are serialized as JSON `null`. A resolved supplier payment has values
+for `paymentId`, `paymentReference`, `receiptId`, `receiptCode`, and `sourceUrl`. The first four
+fields are `null` for sale and expense movements. Both supplier-payment movement types use
+`SUPPLIER_PAYMENT` for `sourceType`.
+
+Show `referenceNo` as the label. For `AVAILABLE`, use `sourceUrl` as returned with the existing
+authenticated API client. For `UNAVAILABLE`, show the label without a link. Keep the ledger row
+visible in either case. The source endpoint can still return an error if the source changes or the
+sign-in session expires after reading the ledger.
+
+| Source type | GET destination |
+|---|---|
+| `SALE` | `/api/sales/details?code={encoded sale code}` |
+| `EXPENSE` | `/api/expenses/{sourceId}` |
+| `SUPPLIER_PAYMENT` | `/api/goods-receipts/payments?code={encoded receipt code}` |
+
+The supplier-payment destination opens receipt payment history. Match the history row's `id` to
+the movement's `paymentId` across history pages. To open receipt detail, pass the raw `receiptCode`
+as the `code` query parameter to `GET /api/goods-receipts/details` using the API client's query encoder.
+For a receipt code such as `Vendor/Cash/001`, the returned history URL is
+`/api/goods-receipts/payments?code=Vendor%2FCash%2F001`.
+
+The movement read resolves `sourceId` to the supplier payment in the same cash session, then
+loads the receipt through `supplier_payments.goods_receipt_id`. This also applies to persisted
+payments in closed sessions. A missing payment or a payment from another session returns
+`UNAVAILABLE`, with `paymentId`, `paymentReference`, `receiptId`, `receiptCode`, and `sourceUrl`
+set to `null`. The ledger still returns the recorded `sourceId` and `referenceNo`. If the raw
+response omits `sourceStatus`, `sourceUrl`, and the payment and receipt keys, verify that the API
+instance serving the UI is running a build with movement source metadata.
+
+For example, a sale code of `SALE/IX-2026/0004` produces
+`/api/sales/details?code=SALE%2FIX-2026%2F0004`.
+
+Render reversals as separate rows and use `originalMovementId` to associate them with the
+original movement, which can be on another page. This relationship can still be present when
+the source itself is unavailable. The same authentication rules apply to the ledger and its
+source endpoints. The ledger resolves source records and original movements within the selected
+cash session.
+
+QRIS sales, QRIS supplier payments, and BANK_TRANSFER supplier payments have no drawer entries.
+Release 1 has no sale reversal or standalone drawer adjustment operation.
+
+For browser integration, show the full-session totals beside the movement table. Decode the
+JSON money tokens losslessly before formatting them. The wire format uses whole-rupiah JSON
+numbers. Aggregated totals can exceed the JavaScript safe integer range.
+On refresh after an open-session write, reload the totals and start the movement list at page 1.
+Separate requests for pages and totals can observe different commits while the session is open.
+
+The movement and totals routes read only persisted records. Older sessions can have an incomplete
+ledger. Their calculated ledger totals can differ from the stored closing snapshot in session
+detail. Keep that recorded snapshot visible for closed sessions, and label the calculation as
+ledger totals. The read routes leave both records and balances intact.
+
 ### Sales
 
 Every cashier sale belongs to the open `CashSession`. A sale must be rejected when there is no open session, including a `QRIS` sale.
@@ -517,11 +845,11 @@ This contract does not add `BANK_TRANSFER` as a sale payment method. The current
       "saleStatus": "COMPLETED",
       "paymentStatus": "PAID",
       "correctionStatus": "NONE",
-      "subtotalAmount": 20.0000,
-      "discountAmount": 0.0000,
-      "totalAmount": 20.0000,
-      "paidAmount": 25.0000,
-      "changeAmount": 5.0000,
+      "subtotalAmount": 20,
+      "discountAmount": 0,
+      "totalAmount": 20,
+      "paidAmount": 25,
+      "changeAmount": 5,
       "paymentType": "CASH",
       "description": "",
       "createdAt": "2026-08-29T01:02:03Z",
@@ -615,7 +943,7 @@ A first void of an expense from a closed session is prohibited in Release 1 beca
 ```json
 {
   "expectedCashSessionId": 7,
-  "amount": 12.5000,
+  "amount": 13,
   "category": "FOOD_AND_DRINK",
   "description": "Team meal"
 }
@@ -700,7 +1028,7 @@ Example eligible detail response (the same record shape appears under list `data
   "data": {
     "id": 41,
     "cashSessionId": 7,
-    "amount": 12.5000,
+    "amount": 13,
     "category": "FOOD_AND_DRINK",
     "operationalExpense": true,
     "description": "Team meal",
@@ -721,7 +1049,7 @@ Example closed-session record (`data` value, same HTTP 200 wrapper):
 
 ```json
 {
-  "id": 41, "cashSessionId": 7, "amount": 12.5000,
+  "id": 41, "cashSessionId": 7, "amount": 13,
   "category": "FOOD_AND_DRINK", "operationalExpense": true, "description": "Team meal",
   "voided": false, "canVoid": false, "voidBlockReason": "CASH_SESSION_CLOSED",
   "voidedReason": null, "voidedAt": null, "voidedBy": null,
@@ -733,7 +1061,7 @@ Example already-voided record (`data` value, whether its session is open or clos
 
 ```json
 {
-  "id": 41, "cashSessionId": 7, "amount": 12.5000,
+  "id": 41, "cashSessionId": 7, "amount": 13,
   "category": "FOOD_AND_DRINK", "operationalExpense": true, "description": "Team meal",
   "voided": true, "canVoid": false, "voidBlockReason": "ALREADY_VOIDED",
   "voidedReason": "Duplicate", "voidedAt": "2026-09-11T02:00:00Z", "voidedBy": "admin",
@@ -783,11 +1111,19 @@ session, with source ID equal to the expense ID and reference `EXPENSE-{id}-VOID
 void audit. The original `EXPENSE` cash-out movement remains. Their combined drawer effect is zero;
 the backend maintains expected cash and reconciles the ledger at close.
 
+Use the void response's `data` as the confirmed expense. `GET /api/expenses/{expenseId}` returns
+the same stored audit fields as a successful void or replay. New voids use PostgreSQL's microsecond
+precision in both the first response and later reads. For a result cached before the precision fix,
+an earlier response may carry extra fractional-second digits. The GET returns the persisted audit.
+A result refresh uses read-only requests.
+
 After a void, refresh **`GET /api/cash-sessions/{cashSessionId}`**, using the expense response's
-original session ID, for backend-confirmed `expectedClosingCash` and session status. The existing
-`GET /api/cash-sessions/{cashSessionId}/expected-cash` supplies a backend ledger calculation, and
-`GET /api/cash-sessions/{cashSessionId}/movements` exposes the audit ledger. The frontend must never
-add the expense amount to a local drawer balance. No session reopening, retargeting, or post-close
+original session ID, for backend-confirmed `data.expectedClosingCash` and `data.status`.
+`GET /api/cash-sessions/current` provides the same values while that session is current, and returns
+HTTP 200 with `data: null` when no session is open.
+`GET /api/cash-sessions/{cashSessionId}/expected-cash` calculates `data.expectedClosingCash` from
+the ledger. `GET /api/cash-sessions/{cashSessionId}/movements` exposes the original and reversal
+entries. Display the backend balance directly. No session reopening, retargeting, or post-close
 correction is implemented by this contract.
 
 ### Allowed expense categories
@@ -813,8 +1149,8 @@ For one cash session:
 cash sales
   = sum(Sale.totalAmount where Sale.paymentType = CASH)
 
-cash supplier payments
-  = sum(supplier payment amount where payment method = CASH)
+active cash supplier payments
+  = sum(non-voided supplier payment amount where payment method = CASH)
 
 active cash expenses
   = sum(Expense.amount where Expense.isVoided = false)
@@ -822,7 +1158,7 @@ active cash expenses
 expected closing cash
   = openingCash
   + cash sales
-  - cash supplier payments
+  - active cash supplier payments
   - active cash expenses
 
 cash variance
@@ -830,7 +1166,7 @@ cash variance
   - expected closing cash
 ```
 
-All terms are restricted to records linked to that cash session. The calculated expected closing cash and variance are rounded to scale four using `HALF_UP` at the reconciliation boundary.
+All terms are restricted to records linked to that cash session. Expected closing cash and variance are exact whole-rupiah results.
 
 `QRIS` sales, `QRIS` supplier payments, and `BANK_TRANSFER` supplier payments are excluded from drawer reconciliation. A voided expense contributes zero. Release 1 has no approved miscellaneous drawer adjustment type; a correction must use an approved auditable source and must not be hidden by editing `openingCash`, `closingCash`, a sale, a payment, or an expense amount.
 
@@ -973,8 +1309,7 @@ calendar dates earlier. Daily amounts and counts are calculated by one bounded P
 that generates all seven calendar dates, joins persisted sales to each date's half-open store-zone
 interval, and returns explicit zero rows. Authoritative period amount and count are calculated in
 that same query set with database window aggregates; the frontend is never asked to add day rows,
-and sale entities are not loaded. This definition preserves fractional monetary values without
-conversion through binary floating point.
+and sale entities are not loaded. The totals use exact whole-rupiah arithmetic.
 
 **Stock attention.** This is immediate cashier availability at `StockLocation.STORE`, not total
 inventory. One bounded aggregate query returns the two counts and one bounded query returns at most
@@ -1030,7 +1365,7 @@ authenticated item list and supplies no unsupported stock-state filter or fronte
     "businessDate": "2026-09-12",
     "storeZoneId": "Asia/Jakarta",
     "salesToday": {
-      "salesAmount": 250000.1250,
+      "salesAmount": 250000,
       "transactionCount": 12,
       "periodStart": "2026-09-11T17:00:00Z",
       "periodEndExclusive": "2026-09-12T17:00:00Z",
@@ -1044,28 +1379,28 @@ authenticated item list and supplies no unsupported stock-state filter or fronte
     "salesLast7Days": {
       "periodStartDate": "2026-09-06",
       "periodEndDate": "2026-09-12",
-      "totalSalesAmount": 450000.3750,
+      "totalSalesAmount": 450000,
       "totalTransactionCount": 20,
       "days": [
         {
           "businessDate": "2026-09-06",
-          "salesAmount": 0.0000,
+          "salesAmount": 0,
           "transactionCount": 0,
           "periodStart": "2026-09-05T17:00:00Z",
           "periodEndExclusive": "2026-09-06T17:00:00Z"
         },
         {
           "businessDate": "2026-09-07",
-          "salesAmount": 200000.2500,
+          "salesAmount": 200000,
           "transactionCount": 8,
           "periodStart": "2026-09-06T17:00:00Z",
           "periodEndExclusive": "2026-09-07T17:00:00Z"
         },
-        { "businessDate": "2026-09-08", "salesAmount": 0.0000, "transactionCount": 0, "periodStart": "2026-09-07T17:00:00Z", "periodEndExclusive": "2026-09-08T17:00:00Z" },
-        { "businessDate": "2026-09-09", "salesAmount": 0.0000, "transactionCount": 0, "periodStart": "2026-09-08T17:00:00Z", "periodEndExclusive": "2026-09-09T17:00:00Z" },
-        { "businessDate": "2026-09-10", "salesAmount": 0.0000, "transactionCount": 0, "periodStart": "2026-09-09T17:00:00Z", "periodEndExclusive": "2026-09-10T17:00:00Z" },
-        { "businessDate": "2026-09-11", "salesAmount": 0.0000, "transactionCount": 0, "periodStart": "2026-09-10T17:00:00Z", "periodEndExclusive": "2026-09-11T17:00:00Z" },
-        { "businessDate": "2026-09-12", "salesAmount": 250000.1250, "transactionCount": 12, "periodStart": "2026-09-11T17:00:00Z", "periodEndExclusive": "2026-09-12T17:00:00Z" }
+        { "businessDate": "2026-09-08", "salesAmount": 0, "transactionCount": 0, "periodStart": "2026-09-07T17:00:00Z", "periodEndExclusive": "2026-09-08T17:00:00Z" },
+        { "businessDate": "2026-09-09", "salesAmount": 0, "transactionCount": 0, "periodStart": "2026-09-08T17:00:00Z", "periodEndExclusive": "2026-09-09T17:00:00Z" },
+        { "businessDate": "2026-09-10", "salesAmount": 0, "transactionCount": 0, "periodStart": "2026-09-09T17:00:00Z", "periodEndExclusive": "2026-09-10T17:00:00Z" },
+        { "businessDate": "2026-09-11", "salesAmount": 0, "transactionCount": 0, "periodStart": "2026-09-10T17:00:00Z", "periodEndExclusive": "2026-09-11T17:00:00Z" },
+        { "businessDate": "2026-09-12", "salesAmount": 250000, "transactionCount": 12, "periodStart": "2026-09-11T17:00:00Z", "periodEndExclusive": "2026-09-12T17:00:00Z" }
       ],
       "drillDown": { "destination": "SALES_HISTORY", "reference": null, "startDate": "2026-09-06", "endDate": "2026-09-12" }
     },
@@ -1085,11 +1420,11 @@ authenticated item list and supplies no unsupported stock-state filter or fronte
       "sessionId": 7,
       "openedAt": "2026-09-11T17:05:00Z",
       "openedBy": "cashier",
-      "openingCash": 100000.0000,
-      "totalCashIn": 175000.1250,
-      "totalCashOut": 25000.5000,
-      "expectedClosingCash": 249999.6250,
-      "activeExpenseAmount": 5000.5000,
+      "openingCash": 100000,
+      "totalCashIn": 175000,
+      "totalCashOut": 25000,
+      "expectedClosingCash": 250000,
+      "activeExpenseAmount": 5000,
       "activeExpenseCount": 2,
       "drillDowns": [
         {
@@ -1107,7 +1442,7 @@ authenticated item list and supplies no unsupported stock-state filter or fronte
       ]
     },
     "supplierPayables": {
-      "outstandingAmount": 82500.2500,
+      "outstandingAmount": 82500,
       "openReceiptCount": 3,
       "drillDown": {
         "destination": "PAYABLES",
@@ -1133,7 +1468,7 @@ authenticated item list and supplies no unsupported stock-state filter or fronte
     "businessDate": "2026-09-12",
     "storeZoneId": "Asia/Jakarta",
     "salesToday": {
-      "salesAmount": 0.0000,
+      "salesAmount": 0,
       "transactionCount": 0,
       "periodStart": "2026-09-11T17:00:00Z",
       "periodEndExclusive": "2026-09-12T17:00:00Z",
@@ -1147,16 +1482,16 @@ authenticated item list and supplies no unsupported stock-state filter or fronte
     "salesLast7Days": {
       "periodStartDate": "2026-09-06",
       "periodEndDate": "2026-09-12",
-      "totalSalesAmount": 0.0000,
+      "totalSalesAmount": 0,
       "totalTransactionCount": 0,
       "days": [
-        { "businessDate": "2026-09-06", "salesAmount": 0.0000, "transactionCount": 0, "periodStart": "2026-09-05T17:00:00Z", "periodEndExclusive": "2026-09-06T17:00:00Z" },
-        { "businessDate": "2026-09-07", "salesAmount": 0.0000, "transactionCount": 0, "periodStart": "2026-09-06T17:00:00Z", "periodEndExclusive": "2026-09-07T17:00:00Z" },
-        { "businessDate": "2026-09-08", "salesAmount": 0.0000, "transactionCount": 0, "periodStart": "2026-09-07T17:00:00Z", "periodEndExclusive": "2026-09-08T17:00:00Z" },
-        { "businessDate": "2026-09-09", "salesAmount": 0.0000, "transactionCount": 0, "periodStart": "2026-09-08T17:00:00Z", "periodEndExclusive": "2026-09-09T17:00:00Z" },
-        { "businessDate": "2026-09-10", "salesAmount": 0.0000, "transactionCount": 0, "periodStart": "2026-09-09T17:00:00Z", "periodEndExclusive": "2026-09-10T17:00:00Z" },
-        { "businessDate": "2026-09-11", "salesAmount": 0.0000, "transactionCount": 0, "periodStart": "2026-09-10T17:00:00Z", "periodEndExclusive": "2026-09-11T17:00:00Z" },
-        { "businessDate": "2026-09-12", "salesAmount": 0.0000, "transactionCount": 0, "periodStart": "2026-09-11T17:00:00Z", "periodEndExclusive": "2026-09-12T17:00:00Z" }
+        { "businessDate": "2026-09-06", "salesAmount": 0, "transactionCount": 0, "periodStart": "2026-09-05T17:00:00Z", "periodEndExclusive": "2026-09-06T17:00:00Z" },
+        { "businessDate": "2026-09-07", "salesAmount": 0, "transactionCount": 0, "periodStart": "2026-09-06T17:00:00Z", "periodEndExclusive": "2026-09-07T17:00:00Z" },
+        { "businessDate": "2026-09-08", "salesAmount": 0, "transactionCount": 0, "periodStart": "2026-09-07T17:00:00Z", "periodEndExclusive": "2026-09-08T17:00:00Z" },
+        { "businessDate": "2026-09-09", "salesAmount": 0, "transactionCount": 0, "periodStart": "2026-09-08T17:00:00Z", "periodEndExclusive": "2026-09-09T17:00:00Z" },
+        { "businessDate": "2026-09-10", "salesAmount": 0, "transactionCount": 0, "periodStart": "2026-09-09T17:00:00Z", "periodEndExclusive": "2026-09-10T17:00:00Z" },
+        { "businessDate": "2026-09-11", "salesAmount": 0, "transactionCount": 0, "periodStart": "2026-09-10T17:00:00Z", "periodEndExclusive": "2026-09-11T17:00:00Z" },
+        { "businessDate": "2026-09-12", "salesAmount": 0, "transactionCount": 0, "periodStart": "2026-09-11T17:00:00Z", "periodEndExclusive": "2026-09-12T17:00:00Z" }
       ],
       "drillDown": { "destination": "SALES_HISTORY", "reference": null, "startDate": "2026-09-06", "endDate": "2026-09-12" }
     },
@@ -1189,7 +1524,7 @@ authenticated item list and supplies no unsupported stock-state filter or fronte
       ]
     },
     "supplierPayables": {
-      "outstandingAmount": 0.0000,
+      "outstandingAmount": 0,
       "openReceiptCount": 0,
       "drillDown": {
         "destination": "PAYABLES",
@@ -1211,8 +1546,8 @@ This matrix defines only mutability needed by the approved contract. Fields not 
 | `Item` | Ordinary master-data maintenance is outside this contract's mutability rules. `baseUnitOfMeasure` and `fractionalQuantityAllowed` may change only while the item has no movements. | Both measurement fields become immutable when the first `StockMovement` exists. `stockStore` and `stockWarehouse` are never directly maintained as master data. | Stock changes use `StockMovementService`. UOM or fractional-policy conversion is not a correction path in Release 1. |
 | `StockMovement` | Created once as part of a stock transaction. | Item, location, direction, quantity, source, and before/after balances are immutable after recording. | Record a compensating/correction movement through `StockMovementService`; retain the original. |
 | `Sale` / `SaleItem` | Created as one fully settled, `COMPLETED` sale transaction and linked to the open `CashSession`. | The session link, payment method, lines, quantities, unit-price snapshots, and calculated amounts are transaction facts after recording. | No sale correction mutation exists in Release 1; retain the posted sale and report `correctionStatus: NONE`. |
-| `GoodsReceipt` / `GoodsReceiptItem` | Created as one receipt transaction with stock movements and payable impact. | Supplier, receipt lines, quantities, purchase-price snapshots, totals, and resulting movements are transaction facts after recording. | Receipt cancellation/return behavior is unresolved; do not edit a recorded receipt to simulate it. |
-| Supplier payment record | Recorded with amount, method, payable application, and cash-session link when it is a drawer-cash payment. | Those financial facts are immutable after recording. | Payment reversal/void behavior is unresolved; do not delete or overwrite a recorded payment. |
+| `GoodsReceipt` / `GoodsReceiptItem` | Created as one receipt transaction with stock movements and payable impact. A posted receipt with no recorded payments can be cancelled. | Supplier, receipt lines, quantities, purchase-price snapshots, totals, and resulting movements are transaction facts after recording. | Cancel eligible receipts with compensating stock movements and audit metadata. Returns and corrections for receipts with payment history remain unresolved. |
+| Supplier payment record | Recorded with amount, method, payable application, and cash-session link when it is a drawer-cash payment. May gain void audit metadata. | Original financial and recording facts are immutable. | An audited void restores the payable. A first CASH void requires the original session to be open and adds one compensating movement. |
 | `Supplier` | Supplier master data may be maintained independently of transaction facts. | Historical receipts and payments retain their transaction identity; the supplier's payable is not a directly editable balance. | Correct source receipts/payments through an approved audit path, not by overwriting debt. |
 | `CashSession` | An `OPEN` session may receive eligible sales and drawer-affecting records. Closing sets actual `closingCash`, `closedAt`, and `CLOSED`. | `openingCash` and `openedAt` are opening facts. A `CLOSED` session rejects new drawer-affecting records. | Reopen and post-close correction behavior is unresolved. |
 | `Expense` | Created in an open session. It may gain void metadata through the approved void/reversal path. | Original amount, category, description, session, and audit data remain present. It is never deleted. | A first void requires the original session to be open. Already-committed voids replay after close; a future post-close correction workflow is outside Release 1. |
@@ -1247,7 +1582,7 @@ These observations describe the repository at review time; they are not addition
 - `StockMovementService` already centralizes sale, goods-receipt, and adjustment movements and prevents a negative result, but its interface and implementation currently use integer quantities.
 - Current item create/update DTOs allow stock balances to enter through item master-data requests. That conflicts with opening-balance movements and the rule that all stock mutation goes through `StockMovementService`.
 - The current Flyway baseline does not yet align with mapped columns such as the two stock locations and movement before/after/location fields, and does not define all mapped supplier, cash-session, and expense structures.
-- `GoodsReceipt`, `GoodsReceiptItem`, and `Supplier` exist in the domain. Supplier-payment behavior does not yet have a repository-visible domain model or service.
+- `GoodsReceipt`, `GoodsReceiptItem`, `Supplier`, and `SupplierPayment` exist in the domain. BE-14 implements the immutable payment ledger and the audited void described above.
 - The earlier absence of expense and cash-session application services/controllers is superseded by the implemented contracts above. Expense create/list/detail/void now return backend-owned void eligibility (FE-30); first voids after close remain prohibited, while committed voids replay without another movement.
 - The current sale `PaymentType` contains `CASH` and `QRIS`. `BANK_TRANSFER` is approved for supplier payments, not automatically for sales.
 - No React source tree or `package.json` was found in this Maven repository, so the existing React web client's request/response contract could not be verified here.
@@ -1271,8 +1606,8 @@ The following are recommendations, not approved product features:
 The approved contract is sufficient for planning, but these decisions are required before the affected implementation can be completed:
 
 1. The allowed `baseUnitOfMeasure` values and whether they are stored as an enum, controlled code, or another representation.
-2. Supplier-payment allocation across receipts, overpayment handling, and the supplier-payment void/reversal policy.
-3. Goods-receipt cancellation/return behavior.
+2. A future CASH supplier-payment correction workflow after the original session closes. Release 1 limits payments to a single receipt and rejects overpayment.
+3. Goods-receipt returns and corrections for receipts with payment history.
 4. A future post-close expense-correction workflow that does not mutate a reconciled session.
 5. Cash-session reopen policy and authorization, if reopening is to exist at all.
 6. The React web client API contract beyond the sale checkout contract documented above, because that client is not present in this repository.

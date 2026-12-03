@@ -84,13 +84,13 @@ public class SupplierServiceImpl implements SupplierService {
             .supplierName(supplier.getName())
             .totalPostedAmount(totalPosted)
             .paidAmount(paidAmount)
-            .outstandingAmount(CashMoneyUtil.reconciliationBoundary(
+            .outstandingAmount(CashMoneyUtil.exactRupiah(
                 totalPosted.subtract(paidAmount)))
             .build();
     }
 
     private BigDecimal normalizedMoney(BigDecimal value) {
-        return CashMoneyUtil.reconciliationBoundary(
+        return CashMoneyUtil.exactRupiah(
             value == null ? BigDecimal.ZERO : value);
     }
 

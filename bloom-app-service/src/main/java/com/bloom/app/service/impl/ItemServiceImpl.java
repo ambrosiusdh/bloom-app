@@ -1,5 +1,6 @@
 package com.bloom.app.service.impl;
 
+import com.bloom.app.api.dto.request.item.BulkBarcodeRequest;
 import com.bloom.app.api.dto.request.item.CreateItemRequest;
 import com.bloom.app.api.dto.request.item.FilterItemRequest;
 import com.bloom.app.api.dto.request.item.UpdateItemRequest;
@@ -9,6 +10,7 @@ import com.bloom.app.domain.enums.MovementSourceType;
 import com.bloom.app.domain.enums.MovementType;
 import com.bloom.app.domain.enums.StockLocation;
 import com.bloom.app.domain.exception.ResourceNotFoundException;
+import com.bloom.app.domain.exception.ItemSkuAlreadyExistsException;
 import com.bloom.app.domain.exception.StockConcurrencyException;
 import com.bloom.app.domain.model.Item;
 import com.bloom.app.domain.model.ItemCategory;
@@ -19,6 +21,7 @@ import com.bloom.app.service.ItemService;
 import com.bloom.app.service.StockMovementService;
 import com.bloom.app.service.mapper.ItemMapper;
 import com.bloom.app.service.specification.ItemSpecification;
+import com.bloom.app.service.util.CashMoneyUtil;
 import com.bloom.app.service.util.PdfGeneratorUtil;
 import com.bloom.app.domain.validation.InventoryQuantityValidator;
 import jakarta.transaction.Transactional;
@@ -29,6 +32,8 @@ import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.hibernate.exception.ConstraintViolationException;
 
 import java.util.List;
 import java.util.Map;
@@ -51,6 +56,7 @@ public class ItemServiceImpl implements ItemService {
     @Transactional
     public ItemResponse createItem(CreateItemRequest request) {
         log.debug("ItemService createItem using request: {}", request);
+        BigDecimal price = CashMoneyUtil.requireNonNegative(request.getPrice(), "Item price");
         ItemCategory itemCategory = itemCategoryRepository.findByCode(request.getCategoryCode())
             .orElseThrow(() -> new ResourceNotFoundException(ErrorCode.ITEM_CATEGORY_NOT_FOUND.getMessage()));
 
@@ -60,6 +66,7 @@ public class ItemServiceImpl implements ItemService {
         } else {
             sku = request.getSku();
         }
+        assertSkuAvailable(sku);
 
         boolean fractionalQuantityAllowed = Boolean.TRUE.equals(request.getFractionalQuantityAllowed());
         BigDecimal openingStore = openingBalanceOrZero(request.getStockStore());
@@ -69,9 +76,10 @@ public class ItemServiceImpl implements ItemService {
 
         Item item = itemMapper.createRequestToEntity(request);
         assertZeroInitialBalances(item);
+        item.setPrice(price);
         item.setCategory(itemCategory);
         item.setSku(sku);
-        Item savedItem = itemRepository.saveAndFlush(item);
+        Item savedItem = saveItem(item);
         recordOpeningBalance(savedItem, openingStore, StockLocation.STORE);
         recordOpeningBalance(savedItem, openingWarehouse, StockLocation.WAREHOUSE);
         boolean hasStockMovements = openingStore.signum() > 0 || openingWarehouse.signum() > 0;
@@ -84,16 +92,22 @@ public class ItemServiceImpl implements ItemService {
         log.debug("ItemService updateItem using request: {}", request);
         Item item = itemRepository.findItemBySku(sku)
             .orElseThrow(() -> new ResourceNotFoundException("Item not found"));
+        BigDecimal price = request.getPrice() == null ? item.getPrice()
+            : CashMoneyUtil.requireNonNegative(request.getPrice(), "Item price");
+        if (request.getSku() != null && !request.getSku().equals(item.getSku())) {
+            assertSkuAvailable(request.getSku());
+        }
         boolean hasStockMovements = stockMovementService.validateMeasurementRuleChanges(
             item,
             request.getBaseUnitOfMeasure(),
             request.getFractionalQuantityAllowed()
         );
         itemMapper.updateRequestToEntity(request, item);
+        item.setPrice(price);
         InventoryQuantityValidator.validateStock(item.getStockStore(), item.isFractionalQuantityAllowed());
         InventoryQuantityValidator.validateStock(item.getStockWarehouse(), item.isFractionalQuantityAllowed());
         try {
-            return itemMapper.itemToItemResponse(itemRepository.saveAndFlush(item), hasStockMovements);
+            return itemMapper.itemToItemResponse(saveItem(item), hasStockMovements);
         } catch (OptimisticLockingFailureException exception) {
             throw new StockConcurrencyException(item.getSku(), exception);
         }
@@ -178,6 +192,52 @@ public class ItemServiceImpl implements ItemService {
             .toList();
 
         return pdfGeneratorUtil.generateBarcodeLayoutPdf(sortedItems);
+    }
+
+    @Override
+    public byte[] generateCategoryBarcodePdf(String categoryCode) {
+        log.debug("ItemService generateCategoryBarcodePdf using categoryCode: {}", categoryCode);
+        ItemCategory category = itemCategoryRepository.findByCode(categoryCode)
+            .orElseThrow(() -> new ResourceNotFoundException(ErrorCode.ITEM_CATEGORY_NOT_FOUND.getMessage()));
+
+        if (!category.isActive()) {
+            throw new IllegalArgumentException(
+                "Category " + categoryCode + " is inactive and cannot generate barcodes");
+        }
+
+        List<Item> items = itemRepository.findAllByCategoryAndActiveTrueOrderBySkuAsc(category);
+        if (items.isEmpty()) {
+            throw new IllegalArgumentException(
+                "Category " + categoryCode + " has no active items to generate barcodes");
+        }
+        if (items.size() > BulkBarcodeRequest.MAX_BARCODES) {
+            throw new IllegalArgumentException("Cannot request more than 100 barcodes at a time");
+        }
+
+        return pdfGeneratorUtil.generateBarcodeLayoutPdf(items);
+    }
+
+    private void assertSkuAvailable(String sku) {
+        if (itemRepository.existsBySku(sku)) {
+            throw new ItemSkuAlreadyExistsException(sku);
+        }
+    }
+
+    private Item saveItem(Item item) {
+        try {
+            return itemRepository.saveAndFlush(item);
+        } catch (DataIntegrityViolationException exception) {
+            // The database closes the race after the precheck. Do not query a failed transaction
+            // or misclassify unrelated integrity failures as duplicate SKUs.
+            for (Throwable cause = exception; cause != null; cause = cause.getCause()) {
+                if (cause instanceof ConstraintViolationException constraint
+                        && "23505".equals(constraint.getSQLState())
+                        && "items_sku_key".equals(constraint.getConstraintName())) {
+                    throw new ItemSkuAlreadyExistsException(item.getSku(), exception);
+                }
+            }
+            throw exception;
+        }
     }
 
     private void recordOpeningBalance(Item item, BigDecimal quantity, StockLocation stockLocation) {

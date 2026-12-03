@@ -2,8 +2,12 @@ package com.bloom.app.web.controller;
 
 import com.bloom.app.api.dto.response.cashsession.CashReconciliationResponse;
 import com.bloom.app.api.dto.response.cashsession.CashMovementResponse;
+import com.bloom.app.api.dto.response.cashsession.CashMovementSourceStatus;
 import com.bloom.app.api.dto.response.cashsession.CashSessionResponse;
 import com.bloom.app.api.exception.GlobalExceptionHandler;
+import com.bloom.app.domain.enums.CashMovementDirection;
+import com.bloom.app.domain.enums.CashMovementSourceType;
+import com.bloom.app.domain.enums.CashMovementType;
 import com.bloom.app.domain.enums.CashSessionStatus;
 import com.bloom.app.domain.exception.CashSessionConflictException;
 import com.bloom.app.domain.exception.ResourceNotFoundException;
@@ -84,6 +88,10 @@ class CashSessionControllerTest {
 
         mockMvc.perform(get("/api/cash-sessions/7/expected-cash"))
             .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.sessionId").value(7))
+            .andExpect(jsonPath("$.data.openingCash").value(100.0))
+            .andExpect(jsonPath("$.data.totalCashIn").value(50.0))
+            .andExpect(jsonPath("$.data.totalCashOut").value(20.0))
             .andExpect(jsonPath("$.data.expectedClosingCash").value(130.0));
     }
 
@@ -135,9 +143,9 @@ class CashSessionControllerTest {
         CashSessionResponse closed = CashSessionResponse.builder()
             .id(42L)
             .openingCash(new BigDecimal("100.0000"))
-            .expectedClosingCash(new BigDecimal("140.2500"))
-            .actualClosingCash(new BigDecimal("139.7500"))
-            .difference(new BigDecimal("-0.5000"))
+            .expectedClosingCash(new BigDecimal("140"))
+            .actualClosingCash(new BigDecimal("139"))
+            .difference(new BigDecimal("-1"))
             .status(CashSessionStatus.CLOSED)
             .openedAt(Instant.parse("2026-08-20T01:02:03Z"))
             .openedBy("alice")
@@ -168,9 +176,9 @@ class CashSessionControllerTest {
             .andExpect(jsonPath("$.code").value(200))
             .andExpect(jsonPath("$.data.content[0].id").value(42))
             .andExpect(jsonPath("$.data.content[0].openingCash").value(100.0))
-            .andExpect(jsonPath("$.data.content[0].expectedClosingCash").value(140.25))
-            .andExpect(jsonPath("$.data.content[0].actualClosingCash").value(139.75))
-            .andExpect(jsonPath("$.data.content[0].difference").value(-0.5))
+            .andExpect(jsonPath("$.data.content[0].expectedClosingCash").value(140))
+            .andExpect(jsonPath("$.data.content[0].actualClosingCash").value(139))
+            .andExpect(jsonPath("$.data.content[0].difference").value(-1))
             .andExpect(jsonPath("$.data.content[0].status").value("CLOSED"))
             .andExpect(jsonPath("$.data.content[0].openedAt").exists())
             .andExpect(jsonPath("$.data.content[0].openedBy").value("alice"))
@@ -190,7 +198,7 @@ class CashSessionControllerTest {
             .andExpect(jsonPath("$.data.last").value(true))
             .andExpect(jsonPath("$.data.empty").value(false))
             .andExpect(content().string(containsString("\"openingCash\":100.0000")))
-            .andExpect(content().string(containsString("\"actualClosingCash\":139.7500")));
+            .andExpect(content().string(containsString("\"actualClosingCash\":139")));
 
         verify(cashSessionService).getSessionHistory(
             eq(null), argThat(pageable -> pageable.getPageNumber() == 0
@@ -257,9 +265,9 @@ class CashSessionControllerTest {
             CashSessionResponse.builder()
                 .id(42L)
                 .openingCash(new BigDecimal("100.0000"))
-                .expectedClosingCash(new BigDecimal("140.2500"))
-                .actualClosingCash(new BigDecimal("139.7500"))
-                .difference(new BigDecimal("-0.5000"))
+                .expectedClosingCash(new BigDecimal("140"))
+                .actualClosingCash(new BigDecimal("139"))
+                .difference(new BigDecimal("-1"))
                 .status(CashSessionStatus.CLOSED)
                 .openedAt(Instant.parse("2026-08-20T01:02:03Z"))
                 .openedBy("alice")
@@ -271,9 +279,9 @@ class CashSessionControllerTest {
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.data.id").value(42))
             .andExpect(jsonPath("$.data.openingCash").value(100.0))
-            .andExpect(jsonPath("$.data.expectedClosingCash").value(140.25))
-            .andExpect(jsonPath("$.data.actualClosingCash").value(139.75))
-            .andExpect(jsonPath("$.data.difference").value(-0.5))
+            .andExpect(jsonPath("$.data.expectedClosingCash").value(140))
+            .andExpect(jsonPath("$.data.actualClosingCash").value(139))
+            .andExpect(jsonPath("$.data.difference").value(-1))
             .andExpect(jsonPath("$.data.status").value("CLOSED"))
             .andExpect(jsonPath("$.data.openedBy").value("alice"))
             .andExpect(jsonPath("$.data.closedBy").value("bob"));
@@ -293,8 +301,17 @@ class CashSessionControllerTest {
     void returnsMovementsUsingExistingOneBasedPaginationConvention() throws Exception {
         CashMovementResponse movement = CashMovementResponse.builder()
             .id(99L)
-            .referenceNo("SALE-99")
+            .sessionId(7L)
+            .movementType(CashMovementType.SALE_PAYMENT)
+            .sourceType(CashMovementSourceType.SALE)
+            .sourceId(98L)
+            .referenceNo("SALE/IX-2026/0004")
+            .sourceStatus(CashMovementSourceStatus.AVAILABLE)
+            .sourceUrl("/api/sales/details?code=SALE%2FIX-2026%2F0004")
+            .amount(new BigDecimal("999999999999999"))
+            .direction(CashMovementDirection.IN)
             .recordedAt(Instant.parse("2026-08-18T01:00:00Z"))
+            .actor("cashier")
             .build();
         when(cashSessionService.getSessionMovements(eq(7L), any())).thenReturn(
             new PageImpl<>(List.of(movement), PageRequest.of(1, 1), 2));
@@ -304,6 +321,22 @@ class CashSessionControllerTest {
                 .param("size", "1"))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.data.content[0].id").value(99))
+            .andExpect(jsonPath("$.data.content[0].sessionId").value(7))
+            .andExpect(jsonPath("$.data.content[0].movementType").value("SALE_PAYMENT"))
+            .andExpect(jsonPath("$.data.content[0].sourceType").value("SALE"))
+            .andExpect(jsonPath("$.data.content[0].sourceId").value(98))
+            .andExpect(jsonPath("$.data.content[0].referenceNo").value("SALE/IX-2026/0004"))
+            .andExpect(jsonPath("$.data.content[0].sourceStatus").value("AVAILABLE"))
+            .andExpect(jsonPath("$.data.content[0].sourceUrl")
+                .value("/api/sales/details?code=SALE%2FIX-2026%2F0004"))
+            .andExpect(jsonPath("$.data.content[0].receiptId").value(nullValue()))
+            .andExpect(jsonPath("$.data.content[0].receiptCode").value(nullValue()))
+            .andExpect(jsonPath("$.data.content[0].originalMovementId").value(nullValue()))
+            .andExpect(jsonPath("$.data.content[0].direction").value("IN"))
+            .andExpect(jsonPath("$.data.content[0].recordedAt").exists())
+            .andExpect(jsonPath("$.data.content[0].actor").value("cashier"))
+            .andExpect(content().string(containsString("\"amount\":999999999999999")))
+            .andExpect(jsonPath("$.data.number").value(1))
             .andExpect(jsonPath("$.data.totalElements").value(2));
 
         org.mockito.Mockito.verify(cashSessionService).getSessionMovements(
@@ -346,7 +379,7 @@ class CashSessionControllerTest {
     void rejectsMoneyWithMoreThanFourDecimalPlaces() throws Exception {
         mockMvc.perform(post("/api/cash-sessions/open")
                 .contentType(MediaType.APPLICATION_JSON)
-                .content("{\"openingCash\":1.00000}"))
+                .content("{\"openingCash\":1.01}"))
             .andExpect(status().isBadRequest())
             .andExpect(jsonPath("$.errorType").value("ValidationFailed"));
     }

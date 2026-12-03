@@ -3,6 +3,7 @@ package com.bloom.app.persistence.repository;
 import com.bloom.app.domain.enums.MovementSourceType;
 import com.bloom.app.domain.enums.StockLocation;
 import com.bloom.app.domain.model.StockMovement;
+import com.bloom.app.persistence.projection.PersistedStockMovement;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
 import org.springframework.data.jpa.repository.EntityGraph;
@@ -30,6 +31,12 @@ public interface StockMovementRepository
     List<StockMovement> findByCreatedAtBetween(Instant startDate, Instant endDate);
 
     List<StockMovement> findBySourceTypeAndSourceId(MovementSourceType sourceType, Long sourceId);
+
+    @Query("SELECT movement AS movement, movement.createdAt AS createdAt FROM StockMovement movement "
+        + "JOIN FETCH movement.product product LEFT JOIN FETCH product.category "
+        + "WHERE movement.sourceType = :sourceType AND movement.sourceId = :sourceId ORDER BY movement.id")
+    List<PersistedStockMovement> findPersistedDetailsBySourceTypeAndSourceId(
+        @Param("sourceType") MovementSourceType sourceType, @Param("sourceId") Long sourceId);
 
     boolean existsBySourceTypeAndSourceIdAndProduct_IdAndStockLocation(
         MovementSourceType sourceType,

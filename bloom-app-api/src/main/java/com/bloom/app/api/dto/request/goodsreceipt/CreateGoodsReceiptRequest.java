@@ -21,6 +21,9 @@ import java.util.List;
 @AllArgsConstructor
 public class CreateGoodsReceiptRequest {
 
+    @Size(max = 100, message = "Receipt code must not exceed 100 characters")
+    private String code;
+
     @NotNull(message = "Received date is required")
     private Instant receivedDate;
     

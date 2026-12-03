@@ -1,7 +1,8 @@
 package com.bloom.app.api.dto.request.cashsession;
 
+import com.bloom.app.api.validation.WholeRupiah;
+import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.DecimalMin;
-import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.NotNull;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -16,7 +17,9 @@ import java.math.BigDecimal;
 @AllArgsConstructor
 public class OpenCashSessionRequest {
     @NotNull(message = "Opening cash is required")
-    @DecimalMin(value = "0.0000", message = "Opening cash must not be negative")
-    @Digits(integer = 15, fraction = 4, message = "Opening cash must have at most 15 integer and 4 decimal digits")
+    @DecimalMin(value = "0", message = "Opening cash must not be negative")
+    @WholeRupiah
+    @Schema(description = "Whole rupiah, up to 15 digits", maximum = "999999999999999",
+        multipleOf = 1, example = "12500")
     private BigDecimal openingCash;
 }

@@ -15,6 +15,7 @@ import java.time.Instant;
 @AllArgsConstructor
 public class SupplierPaymentResponse {
     private Long id;
+    private String paymentReference;
     private Long receiptId;
     private String receiptCode;
     private Long supplierId;

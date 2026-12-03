@@ -56,7 +56,7 @@ class ExpenseControllerTest {
         when(expenseService.createExpense(any(), any())).thenReturn(ExpenseResponse.builder()
             .id(41L)
             .cashSessionId(7L)
-            .amount(new BigDecimal("12.5000"))
+            .amount(new BigDecimal("13"))
             .category(ExpenseCategory.FOOD_AND_DRINK)
             .operationalExpense(true)
             .canVoid(true)
@@ -66,7 +66,7 @@ class ExpenseControllerTest {
                 .header("Idempotency-Key", "expense-41")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""
-                    {"expectedCashSessionId":7,"amount":12.5000,"category":"FOOD_AND_DRINK","description":"Team meal"}
+                    {"expectedCashSessionId":7,"amount":13.0000,"category":"FOOD_AND_DRINK","description":"Team meal"}
                     """))
             .andExpect(status().isCreated())
             .andExpect(jsonPath("$.success").value(true))
@@ -119,7 +119,7 @@ class ExpenseControllerTest {
         mockMvc.perform(post("/api/expenses")
                 .header("Idempotency-Key", "expense-invalid-money")
                 .contentType(MediaType.APPLICATION_JSON)
-                .content("{\"expectedCashSessionId\":7,\"amount\":1.00000,\"category\":\"CHARITY\"}"))
+                .content("{\"expectedCashSessionId\":7,\"amount\":1.01,\"category\":\"CHARITY\"}"))
             .andExpect(status().isBadRequest())
             .andExpect(jsonPath("$.errorType").value("ValidationFailed"));
 

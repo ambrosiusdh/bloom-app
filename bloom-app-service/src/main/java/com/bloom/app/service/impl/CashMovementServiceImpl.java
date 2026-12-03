@@ -71,8 +71,8 @@ public class CashMovementServiceImpl implements CashMovementService {
 
         BigDecimal signedAmount = prepared.direction() == CashMovementDirection.IN
             ? prepared.amount() : prepared.amount().negate();
-        session.setExpectedClosingCash(CashMoneyUtil.reconciliationBoundary(
-            session.getExpectedClosingCash().add(signedAmount)));
+        session.setExpectedClosingCash(CashMoneyUtil.requireAmount(
+            session.getExpectedClosingCash().add(signedAmount), "Expected closing cash"));
         cashSessionRepository.saveAndFlush(session);
         return cashMovementMapper.toResponse(saved);
     }

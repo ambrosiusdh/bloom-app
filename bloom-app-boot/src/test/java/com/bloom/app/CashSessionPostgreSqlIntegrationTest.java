@@ -7,10 +7,13 @@ import com.bloom.app.api.dto.request.expense.VoidExpenseRequest;
 import com.bloom.app.api.dto.request.sale.CreateSaleRequest;
 import com.bloom.app.api.dto.request.saleitem.CreateSaleItemRequest;
 import com.bloom.app.api.dto.response.cashsession.CashMovementResponse;
+import com.bloom.app.api.dto.response.cashsession.CashMovementSourceStatus;
 import com.bloom.app.api.dto.response.cashsession.CashSessionResponse;
 import com.bloom.app.api.dto.response.expense.ExpenseResponse;
 import com.bloom.app.api.dto.response.sale.SaleCheckoutStatusResponse;
 import com.bloom.app.api.dto.response.sale.SaleResponse;
+import com.bloom.app.domain.enums.CashMovementDirection;
+import com.bloom.app.domain.enums.CashMovementSourceType;
 import com.bloom.app.domain.enums.CashMovementType;
 import com.bloom.app.domain.enums.CashSessionStatus;
 import com.bloom.app.domain.enums.ExpenseCategory;
@@ -36,6 +39,9 @@ import com.bloom.app.service.CashSessionService;
 import com.bloom.app.service.ExpenseService;
 import com.bloom.app.service.SaleService;
 import com.bloom.app.service.command.RecordCashMovementCommand;
+import com.bloom.app.web.controller.CashSessionController;
+import com.bloom.app.web.controller.ExpenseController;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -48,19 +54,22 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
+import org.springframework.http.MediaType;
+import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.authentication.AuthenticationCredentialsNotFoundException;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
 import jakarta.persistence.EntityManagerFactory;
 
 import java.math.BigDecimal;
-import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -73,7 +82,11 @@ import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.assertj.core.api.Assertions.within;
+import static org.assertj.core.api.Assertions.tuple;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
 class CashSessionPostgreSqlIntegrationTest {
@@ -95,6 +108,9 @@ class CashSessionPostgreSqlIntegrationTest {
 
     @Autowired
     private ExpenseService expenseService;
+
+    @Autowired
+    private ObjectMapper objectMapper;
 
     @Autowired
     private ExpenseRepository expenseRepository;
@@ -276,6 +292,112 @@ class CashSessionPostgreSqlIntegrationTest {
     }
 
     @Test
+    void emptyMovementHistoryReconcilesFromOpeningCashWithoutWriting() {
+        authenticateAdmin();
+        CashSessionResponse opened = cashSessionService.openSession(openRequest("100000.0000"));
+
+        var page = cashSessionService.getSessionMovements(opened.getId(), PageRequest.of(0, 20));
+        var totals = cashSessionService.calculateExpectedCash(opened.getId());
+
+        assertThat(page.getContent()).isEmpty();
+        assertThat(page.getTotalElements()).isZero();
+        assertThat(totals.getSessionId()).isEqualTo(opened.getId());
+        assertThat(totals.getOpeningCash()).isEqualByComparingTo("100000.0000");
+        assertThat(totals.getTotalCashIn()).isEqualByComparingTo("0.0000");
+        assertThat(totals.getTotalCashOut()).isEqualByComparingTo("0.0000");
+        assertThat(totals.getExpectedClosingCash()).isEqualByComparingTo("100000.0000");
+        var persisted = cashSessionService.getSessionDetails(opened.getId());
+        assertThat(persisted.getVersion()).isEqualTo(opened.getVersion());
+        assertThat(persisted.getStatus()).isEqualTo(CashSessionStatus.OPEN);
+        assertThat(persisted.getExpectedClosingCash()).isEqualByComparingTo("100000.0000");
+        assertThat(cashMovementRepository.findBySessionId(opened.getId(), PageRequest.of(0, 1)))
+            .isEmpty();
+    }
+
+    @Test
+    void movementHistoryPagesByTimestampAndIdWithinOneSession() {
+        authenticateAdmin();
+        Long firstSessionId = cashSessionService.openSession(openRequest("100000.0000")).getId();
+        String fixtureKey = UUID.randomUUID().toString();
+        // A single insert supplies two persisted rows at exactly the same timestamp.
+        jdbcTemplate.update("""
+            INSERT INTO cash_movements (
+                cash_session_id, movement_type, source_type, source_id, reference_no,
+                amount, direction, recorded_at, actor, idempotency_key
+            ) VALUES
+                (?, 'SALE_PAYMENT', 'SALE', nextval(pg_get_serial_sequence('sales', 'id')),
+                    'FIXTURE-SALE', 15, 'IN',
+                    CURRENT_TIMESTAMP, 'admin', ?),
+                (?, 'EXPENSE', 'EXPENSE', nextval(pg_get_serial_sequence('expenses', 'id')),
+                    'FIXTURE-EXPENSE', 2, 'OUT',
+                    CURRENT_TIMESTAMP, 'admin', ?)
+            """, firstSessionId, fixtureKey + "-sale", firstSessionId, fixtureKey + "-expense");
+        cashSessionService.closeSession(firstSessionId, closeRequest("100013"));
+        Long secondSessionId = cashSessionService.openSession(openRequest("25.0000")).getId();
+        expenseService.createExpense("history-isolation-" + fixtureKey, expenseRequest(secondSessionId,
+            "1", ExpenseCategory.OWNER_WITHDRAWAL, "History isolation fixture"));
+
+        var firstPage = cashSessionService.getSessionMovements(
+            firstSessionId, PageRequest.of(0, 1, Sort.by("id")));
+        var secondPage = cashSessionService.getSessionMovements(firstSessionId, PageRequest.of(1, 1));
+        assertThat(firstPage.getTotalElements()).isEqualTo(2);
+        assertThat(secondPage.getTotalElements()).isEqualTo(2);
+        assertThat(firstPage.getContent()).singleElement()
+            .satisfies(row -> {
+                assertThat(row.getSessionId()).isEqualTo(firstSessionId);
+                assertThat(row.getReferenceNo()).isEqualTo("FIXTURE-EXPENSE");
+                assertThat(row.getSourceStatus()).isEqualTo(CashMovementSourceStatus.UNAVAILABLE);
+                assertThat(row.getSourceUrl()).isNull();
+            });
+        assertThat(secondPage.getContent()).singleElement()
+            .satisfies(row -> {
+                assertThat(row.getSessionId()).isEqualTo(firstSessionId);
+                assertThat(row.getReferenceNo()).isEqualTo("FIXTURE-SALE");
+                assertThat(row.getSourceStatus()).isEqualTo(CashMovementSourceStatus.UNAVAILABLE);
+                assertThat(row.getSourceUrl()).isNull();
+                assertThat(row.getRecordedAt()).isEqualTo(firstPage.getContent().getFirst().getRecordedAt());
+                assertThat(row.getId()).isLessThan(firstPage.getContent().getFirst().getId());
+            });
+        assertThat(cashSessionService.getSessionMovements(firstSessionId, PageRequest.of(2, 1)))
+            .isEmpty();
+        assertThat(cashSessionService.getSessionMovements(secondSessionId, PageRequest.of(0, 20)))
+            .singleElement().extracting(CashMovementResponse::getSessionId).isEqualTo(secondSessionId);
+
+        var totals = cashSessionService.calculateExpectedCash(firstSessionId);
+        assertThat(totals.getOpeningCash()).isEqualByComparingTo("100000.0000");
+        assertThat(totals.getTotalCashIn()).isEqualByComparingTo("15");
+        assertThat(totals.getTotalCashOut()).isEqualByComparingTo("2");
+        assertThat(totals.getExpectedClosingCash()).isEqualByComparingTo("100013");
+        assertThat(cashSessionService.calculateExpectedCash(secondSessionId).getExpectedClosingCash())
+            .isEqualByComparingTo("24");
+    }
+
+    @Test
+    void neverLinksAReversalToAnotherSessionsExpenseOrOriginalMovement() {
+        authenticateAdmin();
+        Long firstSessionId = cashSessionService.openSession(openRequest("100")).getId();
+        ExpenseResponse expense = expenseService.createExpense("original-" + UUID.randomUUID(),
+            expenseRequest(firstSessionId, "10", ExpenseCategory.OWNER_WITHDRAWAL, "First session"));
+        cashSessionService.closeSession(firstSessionId, closeRequest("90"));
+
+        Long secondSessionId = cashSessionService.openSession(openRequest("50")).getId();
+        cashMovementService.recordMovement(movement(secondSessionId,
+            CashMovementType.EXPENSE_REVERSAL, expense.getId(), "ORPHAN-REVERSAL", "10"));
+
+        assertThat(cashSessionService.getSessionMovements(secondSessionId, PageRequest.of(0, 20)))
+            .singleElement().satisfies(row -> {
+                assertThat(row.getSessionId()).isEqualTo(secondSessionId);
+                assertThat(row.getSourceId()).isEqualTo(expense.getId());
+                assertThat(row.getReferenceNo()).isEqualTo("ORPHAN-REVERSAL");
+                assertThat(row.getSourceStatus()).isEqualTo(CashMovementSourceStatus.UNAVAILABLE);
+                assertThat(row.getSourceUrl()).isNull();
+                assertThat(row.getReceiptId()).isNull();
+                assertThat(row.getReceiptCode()).isNull();
+                assertThat(row.getOriginalMovementId()).isNull();
+            });
+    }
+
+    @Test
     void derivesCashPaginatesLedgerClosesAndFreezesFinancialHistory() {
         authenticateAdmin();
         CashSessionResponse opened = cashSessionService.openSession(openRequest("100.0000"));
@@ -427,6 +549,9 @@ class CashSessionPostgreSqlIntegrationTest {
         assertThat(details.getDifference()).isEqualByComparingTo("0.0000");
         assertThat(cashSessionService.calculateExpectedCash(sessionId).getExpectedClosingCash())
             .isEqualByComparingTo("100.0000");
+        assertThat(cashSessionService.getSessionMovements(sessionId, PageRequest.of(0, 20))).isEmpty();
+        assertThat(cashSessionService.getSessionDetails(sessionId))
+            .usingRecursiveComparison().isEqualTo(details);
     }
 
     @Test
@@ -459,6 +584,25 @@ class CashSessionPostgreSqlIntegrationTest {
         assertThat(cashMovementRepository.findByIdempotencyKey(
             "SALE_PAYMENT:" + sale.getId()).orElseThrow().getAmount())
             .isEqualByComparingTo("20.0000");
+        assertThat(cashSessionService.getSessionMovements(sessionId, PageRequest.of(0, 20)))
+            .singleElement().satisfies(row -> {
+                assertThat(row.getSessionId()).isEqualTo(sessionId);
+                assertThat(row.getMovementType()).isEqualTo(CashMovementType.SALE_PAYMENT);
+                assertThat(row.getSourceType()).isEqualTo(CashMovementSourceType.SALE);
+                assertThat(row.getSourceId()).isEqualTo(sale.getId());
+                assertThat(row.getReferenceNo()).isEqualTo(first.getCode());
+                assertThat(row.getReferenceNo()).contains("/");
+                assertThat(row.getSourceStatus()).isEqualTo(CashMovementSourceStatus.AVAILABLE);
+                assertThat(row.getSourceUrl()).isEqualTo(
+                    "/api/sales/details?code=" + first.getCode().replace("/", "%2F"));
+                assertThat(row.getReceiptId()).isNull();
+                assertThat(row.getReceiptCode()).isNull();
+                assertThat(row.getOriginalMovementId()).isNull();
+                assertThat(row.getDirection()).isEqualTo(CashMovementDirection.IN);
+                assertThat(row.getAmount()).isEqualByComparingTo("20.0000");
+                assertThat(row.getActor()).isEqualTo("admin");
+                assertThat(row.getRecordedAt()).isNotNull();
+            });
         assertThat(cashSessionService.getSessionDetails(sessionId).getExpectedClosingCash())
             .isEqualByComparingTo("120.0000");
 
@@ -689,6 +833,9 @@ class CashSessionPostgreSqlIntegrationTest {
         var sale = saleRepository.findByCheckoutIdempotencyKey(checkoutKey).orElseThrow();
         assertThat(cashMovementRepository.findByIdempotencyKey(
             "SALE_PAYMENT:" + sale.getId())).isEmpty();
+        assertThat(cashSessionService.getSessionMovements(sessionId, PageRequest.of(0, 20))).isEmpty();
+        assertThat(cashSessionService.calculateExpectedCash(sessionId).getTotalCashIn())
+            .isEqualByComparingTo("0.0000");
         assertThat(cashSessionService.getSessionDetails(sessionId).getExpectedClosingCash())
             .isEqualByComparingTo("100.0000");
         assertThat(itemRepository.findById(item.id()).orElseThrow().getStockStore())
@@ -880,6 +1027,35 @@ class CashSessionPostgreSqlIntegrationTest {
             .isEqualTo(persisted);
         assertThat(movementCount(created.getId(), "EXPENSE")).isEqualTo(1L);
         assertThat(movementCount(created.getId(), "EXPENSE_REVERSAL")).isEqualTo(1L);
+        assertThat(cashSessionService.getSessionMovements(sessionId, PageRequest.of(0, 20)))
+            .allSatisfy(row -> {
+                assertThat(row.getSessionId()).isEqualTo(sessionId);
+                assertThat(row.getSourceType()).isEqualTo(CashMovementSourceType.EXPENSE);
+                assertThat(row.getSourceId()).isEqualTo(created.getId());
+                assertThat(row.getSourceStatus()).isEqualTo(CashMovementSourceStatus.AVAILABLE);
+                assertThat(row.getSourceUrl()).isEqualTo("/api/expenses/" + created.getId());
+                assertThat(row.getAmount()).isEqualByComparingTo("25.0000");
+            })
+            .extracting(CashMovementResponse::getMovementType, CashMovementResponse::getDirection,
+                CashMovementResponse::getReferenceNo)
+            .containsExactly(
+                tuple(CashMovementType.EXPENSE_REVERSAL, CashMovementDirection.IN,
+                    "EXPENSE-" + created.getId() + "-VOID"),
+                tuple(CashMovementType.EXPENSE, CashMovementDirection.OUT,
+                    "EXPENSE-" + created.getId()));
+        var reversal = cashSessionService.getSessionMovements(sessionId, PageRequest.of(0, 1))
+            .getContent().getFirst();
+        var original = cashSessionService.getSessionMovements(sessionId, PageRequest.of(1, 1))
+            .getContent().getFirst();
+        assertThat(reversal.getOriginalMovementId()).isEqualTo(original.getId());
+        assertThat(original.getOriginalMovementId()).isNull();
+        var totals = cashSessionService.calculateExpectedCash(sessionId);
+        assertThat(totals.getTotalCashIn()).isEqualByComparingTo("25.0000");
+        assertThat(totals.getTotalCashOut()).isEqualByComparingTo("25.0000");
+        assertThat(totals.getExpectedClosingCash()).isEqualByComparingTo("100.0000");
+        var current = cashSessionService.getCurrentSession().orElseThrow();
+        assertThat(current.getId()).isEqualTo(sessionId);
+        assertThat(current.getExpectedClosingCash()).isEqualByComparingTo("100.0000");
         assertThat(cashSessionService.getSessionDetails(sessionId).getExpectedClosingCash())
             .isEqualByComparingTo("100.0000");
     }
@@ -918,16 +1094,16 @@ class CashSessionPostgreSqlIntegrationTest {
         Long sessionA = cashSessionService.openSession(openRequest("100.0000")).getId();
         String key = "closed-replay-" + UUID.randomUUID();
         CreateExpenseRequest request = expenseRequest(
-            sessionA, "12.5000", ExpenseCategory.FOOD_AND_DRINK, "Team meal");
+            sessionA, "13.0000", ExpenseCategory.FOOD_AND_DRINK, "Team meal");
         ExpenseResponse created = expenseService.createExpense(key, request);
         ExpenseResponse persisted = expenseService.getExpense(created.getId());
-        cashSessionService.closeSession(sessionA, closeRequest("87.5000"));
+        cashSessionService.closeSession(sessionA, closeRequest("87"));
         Long sessionB = cashSessionService.openSession(openRequest("200.0000")).getId();
         long expensesBefore = expenseRepository.count();
         long movementsBefore = cashMovementRepository.count();
 
         ExpenseResponse replayed = expenseService.createExpense(key, expenseRequest(
-            sessionA, "12.5", ExpenseCategory.FOOD_AND_DRINK, " Team meal "));
+            sessionA, "13", ExpenseCategory.FOOD_AND_DRINK, " Team meal "));
 
         assertThat(replayed).usingRecursiveComparison()
             .ignoringFields("canVoid", "voidBlockReason").isEqualTo(persisted);
@@ -935,16 +1111,16 @@ class CashSessionPostgreSqlIntegrationTest {
         assertThat(replayed.getVoidBlockReason()).isEqualTo(ExpenseVoidBlockReason.CASH_SESSION_CLOSED);
         assertThat(replayed.getCashSessionId()).isEqualTo(sessionA);
         assertThatThrownBy(() -> expenseService.createExpense(key, expenseRequest(
-            sessionB, "12.5", ExpenseCategory.FOOD_AND_DRINK, "Team meal")))
+            sessionB, "13", ExpenseCategory.FOOD_AND_DRINK, "Team meal")))
             .isInstanceOf(ExpenseIdempotencyConflictException.class);
         assertThatThrownBy(() -> expenseService.createExpense(key, expenseRequest(
-            sessionA, "13", ExpenseCategory.FOOD_AND_DRINK, "Team meal")))
+            sessionA, "14", ExpenseCategory.FOOD_AND_DRINK, "Team meal")))
             .isInstanceOf(ExpenseIdempotencyConflictException.class);
         assertThatThrownBy(() -> expenseService.createExpense(key, expenseRequest(
-            sessionA, "12.5", ExpenseCategory.CHARITY, "Team meal")))
+            sessionA, "13", ExpenseCategory.CHARITY, "Team meal")))
             .isInstanceOf(ExpenseIdempotencyConflictException.class);
         assertThatThrownBy(() -> expenseService.createExpense(key, expenseRequest(
-            sessionA, "12.5", ExpenseCategory.FOOD_AND_DRINK, "Changed")))
+            sessionA, "13", ExpenseCategory.FOOD_AND_DRINK, "Changed")))
             .isInstanceOf(ExpenseIdempotencyConflictException.class);
 
         assertThat(expenseRepository.count()).isEqualTo(expensesBefore);
@@ -1103,17 +1279,38 @@ class CashSessionPostgreSqlIntegrationTest {
     }
 
     @Test
-    void staleEligibilityReplaysFirstVoidAuditEvenWithDifferentReasonAndAfterClose() {
+    void staleEligibilityReplaysFirstVoidAuditEvenWithDifferentReasonAndAfterClose() throws Exception {
         authenticateAdmin();
         Long sessionId = cashSessionService.openSession(openRequest("100")).getId();
         ExpenseResponse created = expenseService.createExpense(
             "stale-void-" + UUID.randomUUID(), expenseRequest(
                 sessionId, "10", ExpenseCategory.CHARITY, "Original note"));
         assertThat(expenseService.getExpense(created.getId()).isCanVoid()).isTrue();
-        ExpenseResponse returned = expenseService.voidExpense(created.getId(), voidRequest("  Duplicate  "));
+        var mvc = MockMvcBuilders.standaloneSetup(new ExpenseController(expenseService),
+                new CashSessionController(cashSessionService))
+            .setMessageConverters(new MappingJackson2HttpMessageConverter(objectMapper))
+            .build();
+        var posted = mvc.perform(post("/api/expenses/{id}/void", created.getId())
+                .contentType(MediaType.APPLICATION_JSON).content("""
+                    {"reason":"  Duplicate  "}
+                    """))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        var details = mvc.perform(get("/api/expenses/{id}", created.getId()))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertThat(objectMapper.readTree(posted).path("data"))
+            .isEqualTo(objectMapper.readTree(details).path("data"));
         ExpenseResponse voided = expenseService.getExpense(created.getId());
-        assertVoidResponseMatchesStoredAudit(returned, voided);
         assertThat(voided.getVoidedReason()).isEqualTo("Duplicate");
+        mvc.perform(get("/api/cash-sessions/{id}", sessionId))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.status").value("OPEN"))
+            .andExpect(jsonPath("$.data.expectedClosingCash").value(100));
+        mvc.perform(get("/api/cash-sessions/current"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.expectedClosingCash").value(100));
+        mvc.perform(get("/api/cash-sessions/{id}/expected-cash", sessionId))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.expectedClosingCash").value(100));
 
         // A later caller's identity/reason cannot replace the confirmed audit result.
         SecurityContextHolder.getContext().setAuthentication(
@@ -1205,9 +1402,7 @@ class CashSessionPostgreSqlIntegrationTest {
     }
 
     private void assertVoidResponseMatchesStoredAudit(ExpenseResponse returned, ExpenseResponse stored) {
-        assertThat(returned).usingRecursiveComparison().ignoringFields("voidedAt").isEqualTo(stored);
-        // PostgreSQL stores microseconds; the first response retains Instant.now() precision.
-        assertThat(returned.getVoidedAt()).isCloseTo(stored.getVoidedAt(), within(1, ChronoUnit.MICROS));
+        assertThat(returned).isEqualTo(stored);
     }
 
     private CompletableFuture<Object> authenticatedOutcome(ExecutorService executor, Supplier<?> operation) {

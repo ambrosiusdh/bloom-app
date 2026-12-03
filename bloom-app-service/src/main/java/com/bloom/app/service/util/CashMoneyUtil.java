@@ -1,45 +1,48 @@
 package com.bloom.app.service.util;
 
+import com.bloom.app.domain.validation.RupiahAmount;
+
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 
 public final class CashMoneyUtil {
-    public static final int SCALE = 4;
-    private static final int MAX_PRECISION = 19;
-
     private CashMoneyUtil() {
     }
 
     public static BigDecimal requireNonNegative(BigDecimal value, String fieldName) {
-        validateShape(value, fieldName);
+        BigDecimal normalized = requireAmount(value, fieldName);
         if (value.signum() < 0) {
             throw new IllegalArgumentException(fieldName + " must not be negative");
         }
-        return value.setScale(SCALE, RoundingMode.UNNECESSARY);
+        return normalized;
     }
 
     public static BigDecimal requirePositive(BigDecimal value, String fieldName) {
-        validateShape(value, fieldName);
+        BigDecimal normalized = requireAmount(value, fieldName);
         if (value.signum() <= 0) {
             throw new IllegalArgumentException(fieldName + " must be positive");
         }
-        return value.setScale(SCALE, RoundingMode.UNNECESSARY);
+        return normalized;
     }
 
-    public static BigDecimal reconciliationBoundary(BigDecimal value) {
-        return value.setScale(SCALE, RoundingMode.HALF_UP);
+    public static BigDecimal lineAmount(BigDecimal quantity, BigDecimal unitPrice) {
+        return quantity.multiply(unitPrice).setScale(RupiahAmount.SCALE, RoundingMode.HALF_UP);
     }
 
-    private static void validateShape(BigDecimal value, String fieldName) {
+    public static BigDecimal exactRupiah(BigDecimal value) {
+        return value.setScale(RupiahAmount.SCALE, RoundingMode.UNNECESSARY);
+    }
+
+    public static BigDecimal requireAmount(BigDecimal value, String fieldName) {
         if (value == null) {
             throw new IllegalArgumentException(fieldName + " is required");
         }
-        if (value.scale() > SCALE) {
-            throw new IllegalArgumentException(fieldName + " must have at most 4 decimal places");
+        if (!RupiahAmount.isInRange(value)) {
+            throw new IllegalArgumentException(fieldName + " exceeds NUMERIC(15,0)");
         }
-        BigDecimal normalized = value.setScale(SCALE, RoundingMode.UNNECESSARY);
-        if (normalized.precision() > MAX_PRECISION) {
-            throw new IllegalArgumentException(fieldName + " exceeds NUMERIC(19,4)");
+        if (!RupiahAmount.isWhole(value)) {
+            throw new IllegalArgumentException(fieldName + " must be whole rupiah");
         }
+        return exactRupiah(value);
     }
 }

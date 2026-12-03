@@ -54,13 +54,12 @@ public interface SupplierPaymentRepository extends JpaRepository<SupplierPayment
 
     @Query("""
         SELECT payment.receipt.id AS receiptId,
-               SUM(payment.amount) AS paidAmount
+               SUM(CASE WHEN payment.voided = false THEN payment.amount ELSE 0 END) AS paidAmount
         FROM SupplierPayment payment
         WHERE payment.receipt.id IN :receiptIds
-          AND payment.voided = false
         GROUP BY payment.receipt.id
         """)
-    List<ReceiptPaymentTotal> sumValidAmountsByReceiptIds(
+    List<ReceiptPaymentTotal> summarizePaymentHistoryByReceiptIds(
         @Param("receiptIds") Collection<Long> receiptIds);
 
 }

@@ -7,6 +7,7 @@ import org.mapstruct.Mapping;
 
 @Mapper(componentModel = "spring")
 public interface SupplierPaymentMapper {
+    @Mapping(target = "paymentReference", expression = "java(SupplierPaymentMapper.paymentReference(payment.getId()))")
     @Mapping(source = "receipt.id", target = "receiptId")
     @Mapping(source = "receipt.code", target = "receiptCode")
     @Mapping(source = "supplier.id", target = "supplierId")
@@ -14,4 +15,8 @@ public interface SupplierPaymentMapper {
     @Mapping(source = "receipt.supplierNameSnapshot", target = "supplierName")
     @Mapping(source = "cashSession.id", target = "cashSessionId")
     SupplierPaymentResponse toResponse(SupplierPayment payment);
+
+    static String paymentReference(Long id) {
+        return "SUPPLIER-PAYMENT-" + id;
+    }
 }

@@ -1,5 +1,7 @@
 package com.bloom.app.api.dto.request.item;
 
+import com.bloom.app.api.validation.WholeRupiah;
+import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.PositiveOrZero;
@@ -25,6 +27,10 @@ public class CreateItemRequest {
     private String description;
 
     @NotNull
+    @PositiveOrZero
+    @WholeRupiah
+    @Schema(description = "Whole rupiah, up to 15 digits", maximum = "999999999999999",
+        multipleOf = 1, example = "12500")
     private BigDecimal price;
 
     @NotNull

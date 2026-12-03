@@ -63,7 +63,7 @@ public class GoodsReceipt {
     @Column(name = "create_request_hash", nullable = false, length = 64, updatable = false)
     private String createRequestHash;
 
-    @Column(name = "total_amount", nullable = false, precision = 19, scale = 4, updatable = false)
+    @Column(name = "total_amount", nullable = false, precision = 15, scale = 0, updatable = false)
     private BigDecimal totalAmount;
 
     @Enumerated(EnumType.STRING)

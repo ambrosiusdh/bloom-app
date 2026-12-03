@@ -17,6 +17,10 @@ public class GoodsReceiptSpecification {
         return (root, query, criteriaBuilder) -> {
             List<Predicate> predicates = new ArrayList<>();
 
+            if (request.getExactCode() != null) {
+                predicates.add(criteriaBuilder.equal(root.get("code"), request.getExactCode()));
+            }
+
             if (request.getCode() != null && !request.getCode().isEmpty()) {
                 predicates.add(criteriaBuilder.like(criteriaBuilder.lower(root.get("code")),
                         "%" + request.getCode().toLowerCase() + "%"));

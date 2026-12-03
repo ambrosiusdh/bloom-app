@@ -45,7 +45,6 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.io.IOException;
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -113,12 +112,10 @@ public class SaleServiceImpl implements SaleService {
                     ErrorCode.SALE_INSUFFICIENT_STOCK_STORE, item.getName(), line.stockLocation());
             }
 
-            BigDecimal unitPrice = item.getPrice();
-            if (unitPrice == null) {
-                throw new IllegalArgumentException("Item price is required: " + item.getSku());
-            }
-            BigDecimal subtotal = unitPrice.multiply(line.quantity())
-                .setScale(4, RoundingMode.HALF_UP);
+            BigDecimal unitPrice = CashMoneyUtil.requireNonNegative(
+                item.getPrice(), "Item price for " + item.getSku());
+            BigDecimal subtotal = CashMoneyUtil.requireNonNegative(
+                CashMoneyUtil.lineAmount(line.quantity(), unitPrice), "Sale line subtotal");
 
             SaleItem saleItem = SaleItem.builder()
                     .item(item)
@@ -133,11 +130,11 @@ public class SaleServiceImpl implements SaleService {
             total = total.add(subtotal);
         }
 
-        BigDecimal subtotalAmount = total.setScale(4, RoundingMode.HALF_UP);
+        BigDecimal subtotalAmount = CashMoneyUtil.requireNonNegative(total, "Sale subtotal");
         BigDecimal discount = CashMoneyUtil.requireNonNegative(
             request.getDiscountAmount(), "Discount amount");
-        BigDecimal totalAmount = subtotalAmount.subtract(discount).setScale(4, RoundingMode.HALF_UP);
-        CashMoneyUtil.requirePositive(totalAmount, "Total amount");
+        BigDecimal totalAmount = CashMoneyUtil.requirePositive(
+            subtotalAmount.subtract(discount), "Sale total after line rounding and discount");
         BigDecimal paidAmount = CashMoneyUtil.requireNonNegative(
             request.getPaidAmount(), "Paid amount");
         BigDecimal changeAmount = validatePaymentAndCalculateChange(
@@ -214,13 +211,13 @@ public class SaleServiceImpl implements SaleService {
                 if (paidAmount.compareTo(totalAmount) < 0) {
                     throw new BusinessException(ErrorCode.SALE_PAID_LESS_THAN_TOTAL);
                 }
-                yield paidAmount.subtract(totalAmount).setScale(4, RoundingMode.HALF_UP);
+                yield paidAmount.subtract(totalAmount);
             }
             case QRIS -> {
                 if (paidAmount.compareTo(totalAmount) != 0) {
                     throw new BusinessException(ErrorCode.SALE_QRIS_PAYMENT_MISMATCH);
                 }
-                yield BigDecimal.ZERO.setScale(4);
+                yield BigDecimal.ZERO;
             }
         };
     }

@@ -126,6 +126,7 @@ class SupplierControllerTest {
     void updateAndActivationUseSeparateContracts() throws Exception {
         when(supplierService.updateSupplier(eq("SUP-001"), any())).thenReturn(response(true));
         when(supplierService.setSupplierActive("SUP-001", false)).thenReturn(response(false));
+        when(supplierService.setSupplierActive("SUP-001", true)).thenReturn(response(true));
 
         mockMvc.perform(put("/api/suppliers/SUP-001")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -138,6 +139,13 @@ class SupplierControllerTest {
                 .content("{\"active\":false}"))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.data.active").value(false));
+
+        mockMvc.perform(patch("/api/suppliers/SUP-001/activation")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"active\":true}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.active").value(true))
+            .andExpect(jsonPath("$.data.code").value("SUP-001"));
     }
 
     @Test

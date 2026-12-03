@@ -26,6 +26,8 @@ import com.bloom.app.service.CashMovementService;
 import com.bloom.app.service.StockMovementService;
 import com.bloom.app.service.mapper.SaleMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.mockito.InOrder;
 import org.mockito.ArgumentCaptor;
@@ -126,13 +128,13 @@ class SaleServiceImplTest {
     }
 
     @Test
-    void aggregatesDuplicateItemLocationLinesAndCapturesPriceSnapshots() {
-        Item item = item("ITEM-1", "12.3456", "2.0000", "2.0000", true);
+    void aggregatesDuplicateItemLocationLinesThenRoundsEachPersistedLine() {
+        Item item = item("ITEM-1", "10005", "2.0000", "2.0000", true);
         CreateSaleRequest request = saleRequest(
-            new BigDecimal("18.0184"),
-            new BigDecimal("0.5000"),
+            new BigDecimal("10010.00"),
+            new BigDecimal("1.0000"),
             line("ITEM-1", "0.2500", StockLocation.STORE),
-            line("ITEM-1", "0.7500", StockLocation.STORE),
+            line("ITEM-1", "0.2500", StockLocation.STORE),
             line("ITEM-1", "0.5000", StockLocation.WAREHOUSE)
         );
         Sale sale = Sale.builder().build();
@@ -151,23 +153,23 @@ class SaleServiceImplTest {
 
         assertThat(response).isSameAs(expectedResponse);
         assertThat(sale.getItems()).hasSize(2);
-        assertThat(sale.getItems().getFirst().getQuantity()).isEqualByComparingTo("1.0000");
-        assertThat(sale.getItems().get(0).getUnitPrice()).isEqualByComparingTo("12.3456");
-        assertThat(sale.getItems().get(0).getSubtotal()).isEqualByComparingTo("12.3456");
+        assertThat(sale.getItems().getFirst().getQuantity()).isEqualByComparingTo("0.5000");
+        assertThat(sale.getItems().get(0).getUnitPrice()).isEqualTo(new BigDecimal("10005"));
+        assertThat(sale.getItems().get(0).getSubtotal()).isEqualTo(new BigDecimal("5003"));
         assertThat(sale.getItems().get(1).getQuantity()).isEqualByComparingTo("0.5000");
-        assertThat(sale.getItems().get(1).getSubtotal()).isEqualByComparingTo("6.1728");
-        assertThat(sale.getSubtotalAmount()).isEqualByComparingTo("18.5184");
-        assertThat(sale.getDiscountAmount()).isEqualByComparingTo("0.5000");
-        assertThat(sale.getTotalAmount()).isEqualByComparingTo("18.0184");
-        assertThat(sale.getPaidAmount()).isEqualByComparingTo("18.0184");
-        assertThat(sale.getChangeAmount()).isEqualByComparingTo("0.0000");
+        assertThat(sale.getItems().get(1).getSubtotal()).isEqualTo(new BigDecimal("5003"));
+        assertThat(sale.getSubtotalAmount()).isEqualTo(new BigDecimal("10006"));
+        assertThat(sale.getDiscountAmount()).isEqualByComparingTo("1");
+        assertThat(sale.getTotalAmount()).isEqualTo(new BigDecimal("10005"));
+        assertThat(sale.getPaidAmount()).isEqualTo(new BigDecimal("10010"));
+        assertThat(sale.getChangeAmount()).isEqualTo(new BigDecimal("5"));
         assertThat(sale.getCashSession().getId()).isEqualTo(7L);
         verify(itemRepository).findBySkuInOrderByIdForUpdate(List.of("ITEM-1"));
         verify(stockMovementService).recordSaleMovements(sale);
         verify(cashMovementService).recordMovement(argThat(command ->
             command.sessionId().equals(7L)
                 && command.sourceId().equals(1L)
-                && command.amount().compareTo(new BigDecimal("18.0184")) == 0));
+                && command.amount().compareTo(new BigDecimal("10005")) == 0));
     }
 
     @Test
@@ -231,13 +233,15 @@ class SaleServiceImplTest {
                     .isEqualTo(ErrorCode.SALE_QRIS_PAYMENT_MISMATCH));
     }
 
-    @Test
-    void requiresOpenSessionBeforeLoadingOrMutatingInventory() {
+    @ParameterizedTest
+    @EnumSource(PaymentType.class)
+    void requiresOpenSessionBeforeLoadingOrMutatingInventory(PaymentType paymentType) {
         when(cashSessionRepository.findFirstByStatusForUpdate(CashSessionStatus.OPEN))
             .thenReturn(Optional.empty());
         CreateSaleRequest request = saleRequest(
             new BigDecimal("10.0000"), BigDecimal.ZERO,
             line("ITEM-1", "1.0000", StockLocation.STORE));
+        request.setPaymentType(paymentType);
 
         assertThatThrownBy(() -> service.createSale("checkout-no-session", request))
             .isInstanceOf(CashSessionConflictException.class)
@@ -289,7 +293,7 @@ class SaleServiceImplTest {
     void rejectsPaymentAgainstCalculatedTotalBeforePersisting() {
         Item item = item("ITEM-1", "10.0000", "5.0000", "0.0000", true);
         CreateSaleRequest request = saleRequest(
-            new BigDecimal("19.9999"), BigDecimal.ZERO,
+            new BigDecimal("19"), BigDecimal.ZERO,
             line("ITEM-1", "2.0000", StockLocation.STORE));
         Sale sale = Sale.builder().build();
 

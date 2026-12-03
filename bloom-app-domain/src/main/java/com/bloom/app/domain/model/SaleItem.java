@@ -38,9 +38,9 @@ public class SaleItem {
     @Column(nullable = false, precision = 19, scale = 4)
     private BigDecimal quantity;
 
-    @Column(nullable = false, precision = 19, scale = 4)
+    @Column(nullable = false, precision = 15, scale = 0)
     private BigDecimal unitPrice;
 
-    @Column(nullable = false, precision = 19, scale = 4)
+    @Column(nullable = false, precision = 15, scale = 0)
     private BigDecimal subtotal;
 }

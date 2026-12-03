@@ -37,7 +37,7 @@ public class Expense {
     @Column(name = "create_request_hash", nullable = false, length = 64, updatable = false)
     private String createRequestHash;
 
-    @Column(nullable = false, precision = 19, scale = 4)
+    @Column(nullable = false, precision = 15, scale = 0)
     private BigDecimal amount;
 
     @Enumerated(EnumType.STRING)

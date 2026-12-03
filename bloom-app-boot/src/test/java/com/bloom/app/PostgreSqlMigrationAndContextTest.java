@@ -171,7 +171,7 @@ class PostgreSqlMigrationAndContextTest {
 
     @Test
     void appliesAllMigrationsAndRemovesOnlySupersededContracts() {
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("22");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("24");
 
         List<Map<String, Object>> stockRows = jdbcTemplate.queryForList("""
             SELECT sku, stock_store, stock_warehouse,
@@ -297,25 +297,25 @@ class PostgreSqlMigrationAndContextTest {
         assertThat(foreignKeyDeleteRule(
             "goods_receipt_items", "fk_goods_receipt_items_receipt")).isEqualTo("RESTRICT");
 
-        assertThat(numericScale("items", "price")).isEqualTo(4);
-        assertThat(numericScale("sales", "subtotal_amount")).isEqualTo(4);
-        assertThat(numericScale("sales", "discount_amount")).isEqualTo(4);
-        assertThat(numericScale("sales", "total_amount")).isEqualTo(4);
-        assertThat(numericScale("sales", "paid_amount")).isEqualTo(4);
-        assertThat(numericScale("sales", "change_amount")).isEqualTo(4);
-        assertThat(numericScale("sale_items", "unit_price")).isEqualTo(4);
-        assertThat(numericScale("sale_items", "subtotal")).isEqualTo(4);
-        assertThat(numericScale("goods_receipts", "total_amount")).isEqualTo(4);
+        assertThat(numericScale("items", "price")).isEqualTo(0);
+        assertThat(numericScale("sales", "subtotal_amount")).isEqualTo(0);
+        assertThat(numericScale("sales", "discount_amount")).isEqualTo(0);
+        assertThat(numericScale("sales", "total_amount")).isEqualTo(0);
+        assertThat(numericScale("sales", "paid_amount")).isEqualTo(0);
+        assertThat(numericScale("sales", "change_amount")).isEqualTo(0);
+        assertThat(numericScale("sale_items", "unit_price")).isEqualTo(0);
+        assertThat(numericScale("sale_items", "subtotal")).isEqualTo(0);
+        assertThat(numericScale("goods_receipts", "total_amount")).isEqualTo(0);
         assertThat(columnExists("goods_receipts", "paid_amount")).isFalse();
-        assertThat(numericScale("supplier_payments", "amount")).isEqualTo(4);
-        assertThat(numericScale("goods_receipt_items", "purchase_price")).isEqualTo(4);
-        assertThat(numericScale("goods_receipt_items", "line_total")).isEqualTo(4);
-        assertThat(numericScale("cash_sessions", "opening_cash")).isEqualTo(4);
-        assertThat(numericScale("cash_sessions", "expected_closing_cash")).isEqualTo(4);
-        assertThat(numericScale("cash_sessions", "actual_closing_cash")).isEqualTo(4);
-        assertThat(numericScale("cash_sessions", "difference")).isEqualTo(4);
-        assertThat(numericScale("cash_movements", "amount")).isEqualTo(4);
-        assertThat(numericScale("expenses", "amount")).isEqualTo(4);
+        assertThat(numericScale("supplier_payments", "amount")).isEqualTo(0);
+        assertThat(numericScale("goods_receipt_items", "purchase_price")).isEqualTo(0);
+        assertThat(numericScale("goods_receipt_items", "line_total")).isEqualTo(0);
+        assertThat(numericScale("cash_sessions", "opening_cash")).isEqualTo(0);
+        assertThat(numericScale("cash_sessions", "expected_closing_cash")).isEqualTo(0);
+        assertThat(numericScale("cash_sessions", "actual_closing_cash")).isEqualTo(0);
+        assertThat(numericScale("cash_sessions", "difference")).isEqualTo(0);
+        assertThat(numericScale("cash_movements", "amount")).isEqualTo(0);
+        assertThat(numericScale("expenses", "amount")).isEqualTo(0);
         assertThat(numericScale("items", "stock_store")).isEqualTo(4);
         assertThat(numericScale("items", "stock_warehouse")).isEqualTo(4);
         assertThat(numericScale("sale_items", "quantity")).isEqualTo(4);
@@ -327,10 +327,10 @@ class PostgreSqlMigrationAndContextTest {
         assertThat(numericScale("stock_movements", "qty_before")).isEqualTo(4);
         assertThat(numericScale("stock_movements", "qty_after")).isEqualTo(4);
         assertThat(numericScale("stock_transfer_lines", "quantity")).isEqualTo(4);
-        assertThat(numericPrecision("items", "price")).isEqualTo(19);
-        assertThat(numericPrecision("sales", "total_amount")).isEqualTo(19);
-        assertThat(numericPrecision("goods_receipts", "total_amount")).isEqualTo(19);
-        assertThat(numericPrecision("supplier_payments", "amount")).isEqualTo(19);
+        assertThat(numericPrecision("items", "price")).isEqualTo(15);
+        assertThat(numericPrecision("sales", "total_amount")).isEqualTo(15);
+        assertThat(numericPrecision("goods_receipts", "total_amount")).isEqualTo(15);
+        assertThat(numericPrecision("supplier_payments", "amount")).isEqualTo(15);
         assertThat(columnExists("stock_transfer_lines", "item_sku")).isTrue();
         assertThat(columnExists("stock_transfer_lines", "item_name")).isTrue();
         assertThat(columnExists("stock_transfer_lines", "unit_of_measure")).isTrue();
@@ -780,7 +780,7 @@ class PostgreSqlMigrationAndContextTest {
         Long itemId = insertInventoryItem("SALE-INTEGRATION", new BigDecimal("1.0000"));
         Item item = itemRepository.findById(itemId).orElseThrow();
         CreateSaleRequest request = CreateSaleRequest.builder()
-            .paidAmount(new BigDecimal("7.5000"))
+            .paidAmount(new BigDecimal("8"))
             .discountAmount(BigDecimal.ZERO)
             .paymentType(PaymentType.CASH)
             .saleItemList(List.of(
@@ -800,8 +800,8 @@ class PostgreSqlMigrationAndContextTest {
         assertThat(savedSale.getItems()).hasSize(1);
         assertThat(savedSale.getItems().getFirst().getQuantity()).isEqualByComparingTo("0.7500");
         assertThat(savedSale.getItems().getFirst().getUnitPrice()).isEqualByComparingTo("10.0000");
-        assertThat(savedSale.getItems().getFirst().getSubtotal()).isEqualByComparingTo("7.5000");
-        assertThat(savedSale.getTotalAmount()).isEqualByComparingTo("7.5000");
+        assertThat(savedSale.getItems().getFirst().getSubtotal()).isEqualByComparingTo("8");
+        assertThat(savedSale.getTotalAmount()).isEqualByComparingTo("8");
         assertThat(savedSale.getCashSession().getId()).isEqualTo(sessionId);
         assertThat(response.getSessionId()).isEqualTo(sessionId);
         assertThat(response.getChangeAmount()).isEqualByComparingTo("0.0000");
@@ -1005,7 +1005,11 @@ class PostgreSqlMigrationAndContextTest {
         );
 
         StockTransferResponse replayed = stockTransferService.createStockTransfer(requestKey, request);
-        assertThat(replayed).usingRecursiveComparison().isEqualTo(created);
+        // Transfer snapshots and ledger facts remain stable. The additive movement
+        // item field follows StockMovementResponse and contains current item metadata.
+        assertThat(replayed).usingRecursiveComparison()
+            .ignoringFieldsMatchingRegexes("movements.*\\.item.*")
+            .isEqualTo(created);
         assertThat(stockMovementRepository.findBySourceTypeAndSourceId(
             MovementSourceType.TRANSFER, saved.getId())).hasSize(4);
 
@@ -1116,7 +1120,9 @@ class PostgreSqlMigrationAndContextTest {
         }
 
         assertThat(results).extracting(StockTransferResponse::getId).containsOnly(results.getFirst().getId());
-        assertThat(results.get(1)).usingRecursiveComparison().isEqualTo(results.getFirst());
+        assertThat(results.get(1)).usingRecursiveComparison()
+            .ignoringFieldsMatchingRegexes("movements.*\\.item.updatedAt")
+            .isEqualTo(results.getFirst());
         StockTransfer transfer = stockTransferRepository.findByRequestKey(requestKey).orElseThrow();
         assertThat(stockMovementRepository.findBySourceTypeAndSourceId(
             MovementSourceType.TRANSFER, transfer.getId())).hasSize(2);

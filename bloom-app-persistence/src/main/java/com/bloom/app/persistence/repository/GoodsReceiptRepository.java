@@ -38,12 +38,17 @@ public interface GoodsReceiptRepository extends JpaRepository<GoodsReceipt, Long
     DashboardSupplierPayablesTotals summarizeOperationalPayables();
 
     Optional<GoodsReceipt> findByCode(String code);
+    boolean existsByCode(String code);
 
     @Query(
         value = "SELECT pg_advisory_xact_lock(hashtextextended('GOODS_RECEIPT_CREATE:' || CAST(:key AS text), 0))",
         nativeQuery = true
     )
     void lockCreateIdempotencyKey(@Param("key") String key);
+
+    @Query(value = "SELECT pg_advisory_xact_lock(hashtextextended('GOODS_RECEIPT_CODE:' || CAST(:code AS text), 0))",
+        nativeQuery = true)
+    void lockReceiptCode(@Param("code") String code);
 
     @EntityGraph(attributePaths = {"supplier", "items", "items.item", "items.item.category"})
     Optional<GoodsReceipt> findByCreateIdempotencyKey(String createIdempotencyKey);
@@ -60,15 +65,10 @@ public interface GoodsReceiptRepository extends JpaRepository<GoodsReceipt, Long
     @Query("SELECT receipt FROM GoodsReceipt receipt WHERE receipt.code = :code")
     Optional<GoodsReceipt> findHeaderByCode(@Param("code") String code);
 
+    // Payment and cancellation serialize on this row before reading payment history.
     @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @EntityGraph(attributePaths = {"supplier", "items", "items.item", "items.item.category"})
-    @Query("SELECT DISTINCT receipt FROM GoodsReceipt receipt WHERE receipt.code = :code")
-    Optional<GoodsReceipt> findByCodeForUpdate(@Param("code") String code);
-
-    @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @EntityGraph(attributePaths = {"supplier"})
     @Query("SELECT receipt FROM GoodsReceipt receipt WHERE receipt.code = :code")
-    Optional<GoodsReceipt> findPaymentHeaderByCodeForUpdate(@Param("code") String code);
+    Optional<GoodsReceipt> findByCodeForUpdate(@Param("code") String code);
 
     boolean existsBySupplierId(Long supplierId);
 
